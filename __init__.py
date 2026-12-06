@@ -3,10 +3,10 @@
 bl_info = {
     "name": "VRM to GMod Playermodel",
     "author": "Pescorr",
-    "version": (0, 1, 0),
+    "version": (0, 2, 0),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar > VRM2GMod",
-    "description": "Convert VRM models to Garry's Mod playermodels with one click",
+    "description": "Convert VRM/VRC/3D models to Garry's Mod playermodels & NPCs",
     "category": "Import-Export",
 }
 
@@ -22,8 +22,21 @@ from .operators import (
     convert_full,
     weight_paint,
     flex_detect,
+    auto_rig,
+    material_setup_op,
+    apply_a_pose,
+    texture_scan,
+    smd_export,
 )
-from .ui import panel
+from .ui import (
+    panel_main,
+    panel_paths,
+    panel_weight_paint,
+    panel_flex,
+    panel_material,
+    panel_material_advanced,
+    panel_diagnostics,
+)
 
 modules = [
     preferences,
@@ -35,7 +48,18 @@ modules = [
     convert_full,
     weight_paint,
     flex_detect,
-    panel,
+    auto_rig,
+    material_setup_op,
+    apply_a_pose,
+    texture_scan,
+    smd_export,
+    panel_main,
+    panel_paths,
+    panel_weight_paint,
+    panel_flex,
+    panel_material,
+    panel_material_advanced,
+    panel_diagnostics,
 ]
 
 

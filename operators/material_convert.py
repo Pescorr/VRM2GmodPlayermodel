@@ -7,6 +7,9 @@ from bpy.types import Operator
 from pathlib import Path
 
 from ..data.vmt_templates import generate_vmt
+from ..data.vmt_properties import extract_vmt_properties
+from ..data.bone_mapping import NPC_CLASS_CONFIG
+from ..preferences import get_preferences
 from ..utils.bone_utils import find_armature
 from ..utils.material_names import (
     sanitize_name,
@@ -35,21 +38,30 @@ class VRM2GMOD_OT_MaterialConvert(Operator):
     def execute(self, context):
         armature = find_armature(context)
         props = context.scene.vrm2gmod
-        model_name = sanitize_name(props.model_name) or "my_vrm_model"
+        model_name = sanitize_name(props.model_name) or "my_model"
 
         output_base = bpy.path.abspath(props.output_path)
         if not output_base:
             output_base = os.path.join(os.path.dirname(bpy.data.filepath or os.getcwd()),
                                        "vrm2gmod_output")
 
+        # Determine model subdirectory based on model_type
+        model_type = getattr(props, 'model_type', 'PLAYERMODEL')
+        if model_type == 'NPC':
+            npc_class_key = getattr(props, 'npc_class', 'CITIZEN')
+            npc_cfg = NPC_CLASS_CONFIG.get(npc_class_key, {})
+            model_subdir = npc_cfg.get("model_dir", "npc")
+        else:
+            model_subdir = "player"
+
         # Directories
         compile_dir = os.path.join(output_base, "compile")
         tex_dir = os.path.join(compile_dir, "textures")
-        materials_dir = os.path.join(output_base, "materials", "models", "player", model_name)
+        materials_dir = os.path.join(output_base, "materials", "models", model_subdir, model_name)
         os.makedirs(tex_dir, exist_ok=True)
         os.makedirs(materials_dir, exist_ok=True)
 
-        cdmaterials = f"models/player/{model_name}"
+        cdmaterials = f"models/{model_subdir}/{model_name}"
 
         # Collect mesh objects
         mesh_objects = [obj for obj in context.scene.objects
@@ -71,14 +83,17 @@ class VRM2GMOD_OT_MaterialConvert(Operator):
         mat_name_map = build_material_name_map(
             materials, model_name=model_name, naming_mode=naming_mode)
 
-        # Build texture override map from UI material_items
+        # Build texture override map and VMT property map from UI material_items
         override_map = {}
+        vmt_props_map = {}
         if hasattr(props, 'material_items'):
             for item in props.material_items:
                 if item.override_texture:
                     abs_path = bpy.path.abspath(item.override_texture)
                     if abs_path and os.path.isfile(abs_path):
                         override_map[item.blender_name] = abs_path
+                # Extract VMT advanced properties for this material
+                vmt_props_map[item.blender_name] = extract_vmt_properties(item)
 
         # Process each material
         vmt_count = 0
@@ -86,7 +101,7 @@ class VRM2GMOD_OT_MaterialConvert(Operator):
         vtf_count = 0
         solid_count = 0
         try:
-            prefs = context.preferences.addons[__package__.split('.')[0]].preferences
+            prefs = get_preferences(context)
             vtfcmd_path = prefs.vtfcmd_path
         except (KeyError, AttributeError):
             # Addon loaded via direct import (headless mode) — no addon prefs
@@ -96,9 +111,13 @@ class VRM2GMOD_OT_MaterialConvert(Operator):
         for mat in materials:
             mat_name = mat_name_map[mat.name]
             override = override_map.get(mat.name)
+            vmt_props = vmt_props_map.get(mat.name)
+            # P5: テクスチャ最大サイズ（0=無効）
+            max_tex = int(getattr(props, 'texture_max_size', 1024))
             result = self._process_material(
                 mat, mat_name, tex_dir, materials_dir, cdmaterials,
                 vtfcmd_path, props.auto_vtf, texture_override=override,
+                vmt_properties=vmt_props, max_texture_size=max_tex,
             )
             tex_count += result['textures']
             vmt_count += result['vmts']
@@ -132,13 +151,17 @@ class VRM2GMOD_OT_MaterialConvert(Operator):
 
     def _process_material(self, mat, mat_name, tex_dir, materials_dir,
                           cdmaterials, vtfcmd_path, auto_vtf,
-                          texture_override=None):
+                          texture_override=None, vmt_properties=None,
+                          max_texture_size=0):
         """Process a single Blender material: extract textures, generate VMT.
 
         Texture resolution order for base texture:
           1. User-specified override file (from material overview panel)
           2. Image texture extracted from shader nodes
           3. Solid-color fallback generated from material's base color
+
+        Args:
+            vmt_properties: Optional dict of VMT advanced properties from UI.
         """
         import shutil
         result = {'textures': 0, 'vmts': 0, 'vtfs': 0, 'tex_status': 'OK'}
@@ -159,12 +182,13 @@ class VRM2GMOD_OT_MaterialConvert(Operator):
                             f"単色テクスチャ生成: {mat_name} (#{r:02X}{g:02X}{b:02X})")
                 if auto_vtf:
                     ok = self._convert_vtf(
-                        vtfcmd_path, tex_dir, materials_dir, base_name)
+                        vtfcmd_path, tex_dir, materials_dir, base_name,
+                        max_texture_size=max_texture_size)
                     if ok:
                         result['vtfs'] += 1
             vmt_content = generate_vmt(
                 texture_name=base_name, cdmaterials=cdmaterials,
-                alpha_mode=alpha_mode)
+                alpha_mode=alpha_mode, properties=vmt_properties)
             vmt_path = os.path.join(materials_dir, f"{mat_name}.vmt")
             with open(vmt_path, 'w', encoding='utf-8') as f:
                 f.write(vmt_content)
@@ -226,7 +250,8 @@ class VRM2GMOD_OT_MaterialConvert(Operator):
                             f"テクスチャオーバーライド適用: {mat_name}")
                 if auto_vtf:
                     ok = self._convert_vtf(
-                        vtfcmd_path, tex_dir, materials_dir, base_name)
+                        vtfcmd_path, tex_dir, materials_dir, base_name,
+                        max_texture_size=max_texture_size)
                     if ok:
                         result['vtfs'] += 1
             except Exception as e:
@@ -242,7 +267,8 @@ class VRM2GMOD_OT_MaterialConvert(Operator):
                 result['tex_status'] = 'OK'
                 if auto_vtf:
                     ok = self._convert_vtf(
-                        vtfcmd_path, tex_dir, materials_dir, base_name)
+                        vtfcmd_path, tex_dir, materials_dir, base_name,
+                        max_texture_size=max_texture_size)
                     if ok:
                         result['vtfs'] += 1
             else:
@@ -263,7 +289,8 @@ class VRM2GMOD_OT_MaterialConvert(Operator):
                             f"単色テクスチャ生成: {mat_name} (#{r:02X}{g:02X}{b:02X})")
                 if auto_vtf:
                     ok = self._convert_vtf(
-                        vtfcmd_path, tex_dir, materials_dir, base_name)
+                        vtfcmd_path, tex_dir, materials_dir, base_name,
+                        max_texture_size=max_texture_size)
                     if ok:
                         result['vtfs'] += 1
             else:
@@ -278,7 +305,7 @@ class VRM2GMOD_OT_MaterialConvert(Operator):
                 if auto_vtf:
                     ok = self._convert_vtf(
                         vtfcmd_path, tex_dir, materials_dir, normal_name,
-                        is_normal_map=True)
+                        is_normal_map=True, max_texture_size=max_texture_size)
                     if ok:
                         result['vtfs'] += 1
             else:
@@ -291,13 +318,14 @@ class VRM2GMOD_OT_MaterialConvert(Operator):
                 result['textures'] += 1
                 if auto_vtf:
                     ok = self._convert_vtf(
-                        vtfcmd_path, tex_dir, materials_dir, emission_name)
+                        vtfcmd_path, tex_dir, materials_dir, emission_name,
+                        max_texture_size=max_texture_size)
                     if ok:
                         result['vtfs'] += 1
             else:
                 emission_name = ""
 
-        # Generate VMT
+        # Generate VMT (with advanced per-material properties if available)
         vmt_content = generate_vmt(
             texture_name=base_name or mat_name,
             cdmaterials=cdmaterials,
@@ -306,6 +334,7 @@ class VRM2GMOD_OT_MaterialConvert(Operator):
             normal_name=normal_name,
             has_emission=bool(emission_name),
             emission_name=emission_name,
+            properties=vmt_properties,
         )
 
         vmt_path = os.path.join(materials_dir, f"{mat_name}.vmt")
@@ -383,11 +412,18 @@ class VRM2GMOD_OT_MaterialConvert(Operator):
         return base_tex, normal_tex, emission_tex, alpha_mode
 
     def _convert_vtf(self, vtfcmd_path, tex_dir, materials_dir, name,
-                      is_normal_map=False):
-        """Convert a PNG texture to VTF, using VTFCmd if available,
-        otherwise falling back to the pure-Python writer."""
+                      is_normal_map=False, max_texture_size=0):
+        """Convert a PNG texture to VTF. Optionally downscale first (P5).
+
+        Args:
+            max_texture_size: Longest-edge limit in px. 0 = disabled.
+        """
         png_path = os.path.join(tex_dir, f"{name}.png")
         vtf_path = os.path.join(materials_dir, f"{name}.vtf")
+
+        # P5: downscale oversized textures before VTF conversion (0 = disabled)
+        if max_texture_size and self._downscale_png(png_path, max_texture_size):
+            pass  # resized in place; proceed to convert the smaller PNG
 
         # Try VTFCmd first (produces DXT5 — smaller files)
         if vtfcmd_path:
@@ -399,6 +435,38 @@ class VRM2GMOD_OT_MaterialConvert(Operator):
         # Fallback: pure-Python BGRA8888 VTF writer
         ok, _ = png_to_vtf_blender(png_path, vtf_path, is_normal_map)
         return ok
+
+    def _downscale_png(self, png_path, max_size):
+        """Downscale a PNG in place if its longest edge exceeds max_size.
+
+        Returns True if the file was resized, False otherwise (including
+        when the image is already within limits or loading fails).
+        """
+        import os as _os
+        if not max_size or max_size <= 0:
+            return False
+        if not _os.path.isfile(png_path):
+            return False
+
+        img = bpy.data.images.load(png_path)
+        try:
+            w, h = img.size
+            longest = max(w, h)
+            if longest <= max_size or longest == 0:
+                return False
+            scale = max_size / float(longest)
+            new_w = max(1, int(round(w * scale)))
+            new_h = max(1, int(round(h * scale)))
+            img.scale(new_w, new_h)
+            # Overwrite the same PNG (keeps file format).
+            img.filepath_raw = png_path
+            img.file_format = 'PNG'
+            img.save()
+        except Exception:
+            return False
+        finally:
+            bpy.data.images.remove(img)   # avoid orphan data-blocks
+        return True
 
     def _save_texture(self, image, output_dir, name):
         """Save a Blender image as PNG with automatic recovery.

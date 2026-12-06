@@ -1115,3 +1115,41 @@ def _physics_bone_index(phys_obj, bone_idx):
 
     # Fallback: root bone
     return 0
+
+
+# ---------------------------------------------------------------------------
+# P4-Phase1: Proportion diagnostics (read-only, no SMD output)
+# ---------------------------------------------------------------------------
+
+def compute_bone_length_ratios(armature):
+    """Return (bone_name, vrm_len, male07_len, ratio) for each non-root bone.
+
+    Uses the same armature-local length computation as
+    _write_skeleton_projected so diagnostics match what proportions.smd
+    actually writes out. Used by convert_full._run_diagnostics to flag
+    extreme proportions (the 1772% / 2364% cases seen on large VRMs).
+
+    Returns a list of tuples; empty if no ValveBiped bones are present.
+    """
+    ordered_bones, bone_idx = _build_ordered_bones(armature)
+    ratios = []
+    for smd_idx, (bone_name, bone) in enumerate(ordered_bones):
+        if bone is None:
+            continue                                   # QC-only helper bone
+        parent_name = VALVEBIPED_HIERARCHY.get(bone_name, "")
+        ref_pos = MALE07_REFERENCE_POSITIONS.get(bone_name, (0.0, 0.0, 0.0))
+        male07_length = math.sqrt(
+            ref_pos[0] ** 2 + ref_pos[1] ** 2 + ref_pos[2] ** 2)
+        if not parent_name or parent_name not in bone_idx:
+            continue                                   # root (Pelvis)
+        pidx = bone_idx[parent_name]
+        _, pbone = ordered_bones[pidx]
+        child_wpos = bone.head_local.copy()
+        parent_wpos = (pbone.head_local.copy() if pbone is not None
+                       else Vector((0.0, 0.0, 0.0)))
+        vrm_length = (child_wpos - parent_wpos).length
+        if male07_length > 1e-3:
+            ratios.append(
+                (bone_name, vrm_length, male07_length,
+                 vrm_length / male07_length))
+    return ratios

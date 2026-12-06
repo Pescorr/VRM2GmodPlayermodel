@@ -119,8 +119,17 @@ class VRM2GMOD_OT_MeshPrepare(Operator):
         # Step 5: Limit vertex weights to 3 bones per vertex
         self._limit_weights(context, combined, max_bones=3)
 
+        # P2: Force-assign unweighted vertices (after _limit_weights)
+        if getattr(context.scene.vrm2gmod, 'force_assign_unweighted', True):
+            forced = self._force_assign_unweighted(context, combined, armature)
+            if forced > 0:
+                self.report({'WARNING'}, f"ウェイト未割当頂点を強制割当: {forced}個")
+
         # Step 6: Triangulate
         self._triangulate(context, combined)
+
+        # P1: Decimate large meshes to Source Engine poly budget
+        self._decimate(context, combined)
 
         # Step 7: Scale to Source Engine units
         self._scale_model(context, armature, combined)
@@ -329,6 +338,114 @@ class VRM2GMOD_OT_MeshPrepare(Operator):
         bpy.ops.mesh.quads_convert_to_tris(quad_method='BEAUTY', ngon_method='BEAUTY')
         bpy.ops.object.mode_set(mode='OBJECT')
         self.report({'INFO'}, f"三角面化完了: {len(obj.data.polygons)}ポリゴン")
+
+    # ------------------------------------------------------------------ P2
+    def _force_assign_unweighted(self, context, obj, armature):
+        """全VGウェイトが約0の頂点を最近傍ValveBiped骨へweight=1.0で割当。
+
+        根本原因: bone_remap Step3 が spring/collider 骨を edit_bones.remove()
+        で削除する際にウェイト移譲を行わない（bone_remap.py L165）。
+        その結果、それらの骨にのみウェイトがあった頂点が zero-weight sum
+        となり、SMDエクスポート時に Pelvis(bone 0) にフォールバックし、
+        重大な歪みが生じる。本メソッドはその最終安全網として _limit_weights
+        の後に実行され、全頂点が少なくとも1本の骨を持つことを保証する。
+
+        Returns: 再割当した頂点数
+        """
+        from mathutils import Vector
+
+        valvebiped_bones = [b for b in armature.data.bones
+                            if b.name.startswith("ValveBiped.")]
+        if not valvebiped_bones:
+            return 0
+
+        # アーマチュアローカル座標での骨線分（head→tail）を事前計算
+        segs = [(b.name, Vector(b.head_local), Vector(b.tail_local))
+                for b in valvebiped_bones]
+
+        def nearest_bone_name(p):
+            """点pに最も近いValveBiped骨線分上の骨名を返す。"""
+            best_i, best_d2 = 0, float('inf')
+            for i, (_name, h, t) in enumerate(segs):
+                ab = t - h
+                t_len2 = ab.length_squared
+                if t_len2 < 1e-9:
+                    # 退化骨（head==tail）は点距離で処理
+                    d2 = (p - h).length_squared
+                else:
+                    u = max(0.0, min(1.0, (p - h).dot(ab) / t_len2))
+                    closest = h + ab * u
+                    d2 = (p - closest).length_squared
+                if d2 < best_d2:
+                    best_i, best_d2 = i, d2
+            return segs[best_i][0]
+
+        # 既存VGを再利用、無ければ作成（indexキャッシュ付き）
+        vg_index_cache = {}
+        def get_or_create_vg(name):
+            idx = vg_index_cache.get(name)
+            if idx is None:
+                vg = obj.vertex_groups.get(name) or obj.vertex_groups.new(name=name)
+                idx = vg.index
+                vg_index_cache[name] = idx
+            return idx
+
+        # mesh-local → armature-local 変換行列（骨のhead/tailはローカル座標）
+        m2a = armature.matrix_world.inverted() @ obj.matrix_world
+
+        assigned = 0
+        for vert in obj.data.vertices:
+            total_w = sum(g.weight for g in vert.groups)
+            if total_w >= 0.01:
+                continue  # 既にウェイトあり — 触らない
+            p_arm = m2a @ Vector(vert.co)
+            target = nearest_bone_name(p_arm)
+            vg_idx = get_or_create_vg(target)
+            vert.groups.clear()
+            vert.groups.add(vg_idx, 1.0, 'REPLACE')
+            assigned += 1
+
+        return assigned
+
+    # ------------------------------------------------------------------ P1
+    def _decimate(self, context, obj):
+        """Decimate(Collapse)でポリゴン数を削減しSource Engine上限に合わせる。
+
+        三角面化後・_scale_model前に挿入することで、SU単位変換がデシメ後の
+        頂点に正しく反映される。Shape Keyが存在する場合はスキップ（flex
+        データの破壊を防ぐ）。
+        """
+        props = context.scene.vrm2gmod
+        if not getattr(props, 'use_decimate', False):
+            return
+
+        ratio = max(0.01, min(1.0, float(getattr(props, 'decimate_ratio', 0.5))))
+
+        # Shape Key防御: _clean_shape_keysはリネームのみで削除しないため、
+        # Basis以外のkeyが残っている場合はデシメをスキップ（flex保護）
+        if (obj.data.shape_keys
+                and len(obj.data.shape_keys.key_blocks) > 1):
+            self.report({'WARNING'}, "デシメーションスキップ（Shape Key存在）")
+            return
+
+        before = len(obj.data.polygons)
+        context.view_layer.objects.active = obj
+        mod = obj.modifiers.new(name="Decimate", type='DECIMATE')
+        mod.decimate_type = 'COLLAPSE'
+        mod.ratio = ratio
+        try:
+            bpy.ops.object.modifier_apply(modifier=mod.name)
+        except RuntimeError as e:
+            # 未適用のmodifierを除去してクリーンな状態を残す
+            obj.modifiers.remove(mod)
+            self.report({'WARNING'}, f"デシメーション失敗（続行）: {e}")
+            return
+
+        after = len(obj.data.polygons)
+        self.report(
+            {'INFO'},
+            f"デシメーション完了: {before} → {after}ポリゴン "
+            f"(ratio={ratio:.2f})")
 
     def _scale_model(self, context, armature, mesh_obj):
         """Scale model to Source Engine units.

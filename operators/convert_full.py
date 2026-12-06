@@ -1,11 +1,14 @@
-"""Full conversion and re-export operators for VRM → GMod playermodel pipeline."""
+"""Full conversion and re-export operators for VRM -> Source Engine pipeline."""
 
 import os
 import shutil
+import time
 import bpy
 from bpy.types import Operator
 
 from ..utils.bone_utils import find_armature
+from ..utils.material_names import sanitize_name
+from ..utils.material_setup import disable_vrm_mtoon_materials
 from ..utils.pose_correction import apply_a_pose
 from ..utils.smd_export import (
     write_reference_smd,
@@ -14,8 +17,10 @@ from ..utils.smd_export import (
     write_reference_skeleton_smd,
     write_flex_vta,
 )
-from ..utils.studiomdl_compile import compile_model
-from ..utils.lua_generate import generate_playermodel_lua
+from ..utils.studiomdl_compile import compile_model, verify_output_files
+from ..utils.lua_generate import generate_playermodel_lua, generate_npc_lua
+from ..data.bone_mapping import NPC_CLASS_CONFIG
+from ..preferences import get_preferences
 
 
 # ------------------------------------------------------------------ Mixin
@@ -177,10 +182,16 @@ class _ConvertMixin:
             path = os.path.dirname(path)
         return ""
 
-    def _compile(self, context, compile_dir, model_name, models_dir):
+    def _compile(self, context, compile_dir, model_name, models_dir,
+                 output_subdir_name=None):
         """Compile the model using studiomdl."""
-        prefs = context.preferences.addons[__package__.split('.')[0]].preferences
-        studiomdl_path = prefs.studiomdl_path
+        try:
+            prefs = get_preferences(context)
+            studiomdl_path = prefs.studiomdl_path
+            studiomdl_timeout = getattr(prefs, 'studiomdl_timeout', 600)
+        except (KeyError, AttributeError):
+            studiomdl_path = ""
+            studiomdl_timeout = 600
 
         if not studiomdl_path or not os.path.isfile(studiomdl_path):
             studiomdl_path = self._find_studiomdl(compile_dir)
@@ -203,11 +214,22 @@ class _ConvertMixin:
         if os.path.isdir(potential_game_dir):
             game_dir = potential_game_dir
 
-        success, log = compile_model(studiomdl_path, qc_path, game_dir)
+        # P3: timeout を prefs から読み取る（getattr で後方互換維持）
+        success, log = compile_model(
+            studiomdl_path, qc_path, game_dir,
+            timeout=studiomdl_timeout)
 
         if success:
             self.report({'INFO'}, "MDLコンパイル成功")
-            studiomdl_output = os.path.join(game_dir, "models", "player", model_name)
+            # Determine model subdirectory from QC $modelname
+            props = context.scene.vrm2gmod
+            if props.model_type == 'NPC':
+                npc_cfg = NPC_CLASS_CONFIG.get(props.npc_class, {})
+                _subdir = npc_cfg.get("model_dir", "npc")
+            else:
+                _subdir = "player"
+            out_folder = output_subdir_name or model_name
+            studiomdl_output = os.path.join(game_dir, "models", _subdir, out_folder)
             for ext in ('.mdl', '.dx90.vtx', '.dx80.vtx', '.sw.vtx', '.vvd', '.phy'):
                 src = os.path.join(studiomdl_output, f"{model_name}{ext}")
                 if os.path.isfile(src):
@@ -218,26 +240,37 @@ class _ConvertMixin:
 
         return success
 
-    def _generate_lua(self, output_base, model_name):
-        """Generate Lua playermodel registration script in the output directory."""
+    def _generate_lua(self, context, output_base, model_name):
+        """Generate Lua registration script (playermodel or NPC)."""
+        props = context.scene.vrm2gmod
         lua_dir = os.path.join(output_base, "lua", "autorun")
         os.makedirs(lua_dir, exist_ok=True)
 
-        lua_path = os.path.join(lua_dir, f"{model_name}_playermodel.lua")
-        lua_content = generate_playermodel_lua(model_name)
+        if props.model_type == 'NPC':
+            npc_cfg = NPC_CLASS_CONFIG.get(props.npc_class, {})
+            model_dir = npc_cfg.get("model_dir", "npc")
+            lua_path = os.path.join(lua_dir, f"{model_name}_npc.lua")
+            lua_content = generate_npc_lua(
+                model_name, props.npc_class, model_dir)
+        else:
+            lua_path = os.path.join(lua_dir, f"{model_name}_playermodel.lua")
+            lua_content = generate_playermodel_lua(model_name)
 
         try:
             with open(lua_path, 'w', encoding='utf-8', newline='\n') as f:
                 f.write(lua_content)
-            self.report({'INFO'},
-                        f"Lua登録スクリプト生成: {model_name}_playermodel.lua")
+            lua_name = os.path.basename(lua_path)
+            self.report({'INFO'}, f"Lua登録スクリプト生成: {lua_name}")
         except Exception as e:
             self.report({'WARNING'}, f"Lua生成エラー: {e}")
 
     def _copy_to_gmod(self, context, output_base, model_name):
         """Copy output files to GMod addons folder."""
-        prefs = context.preferences.addons[__package__.split('.')[0]].preferences
-        gmod_addons = bpy.path.abspath(prefs.gmod_addons_path)
+        try:
+            prefs = get_preferences(context)
+            gmod_addons = bpy.path.abspath(prefs.gmod_addons_path)
+        except (KeyError, AttributeError):
+            gmod_addons = ""
 
         if not gmod_addons or not os.path.isdir(gmod_addons):
             self.report({'WARNING'}, "GMod addonsフォルダが設定されていないか存在しません")
@@ -273,8 +306,14 @@ class _ConvertMixin:
         addon_json = os.path.join(addon_dir, "addon.json")
         if not os.path.isfile(addon_json):
             import json
+            props = context.scene.vrm2gmod
+            model_type = getattr(props, 'model_type', 'PLAYERMODEL')
+            if model_type == 'NPC':
+                title_label = "NPC"
+            else:
+                title_label = "Playermodel"
             addon_info = {
-                "title": f"VRM Playermodel: {model_name}",
+                "title": f"VRM {title_label}: {model_name}",
                 "type": "model",
                 "tags": ["model"],
                 "ignore": ["*.psd", "*.smd", "*.dmx", "*.qc"],
@@ -287,79 +326,163 @@ class _ConvertMixin:
     def _run_export_pipeline(self, context, armature, output_base,
                              compile_dir, models_dir, model_name):
         """Run Steps 3-8 + Lua + Gmod copy (shared between full and re-export)."""
+        props = context.scene.vrm2gmod
+        if props.model_type == 'NPC':
+            npc_cfg = NPC_CLASS_CONFIG.get(props.npc_class, {})
+            model_subdir = npc_cfg.get("model_dir", "npc")
+        else:
+            model_subdir = "player"
+
+        log_lines = []
+        start_time = time.time()
+
+        def log_step(step_num, total, label, status="...", detail=""):
+            msg = f"[{step_num}/{total}] {label} {status}"
+            if detail:
+                msg += f" ({detail})"
+            self.report({'INFO'}, msg)
+            log_lines.append(msg)
+
+        total_steps = 8
 
         # Step 3: Export SMD
-        self.report({'INFO'}, "SMDエクスポート...")
+        log_step(3, total_steps, "SMDエクスポート")
         export_ok = self._export_smd(context, armature, compile_dir, model_name)
         if not export_ok:
+            log_step(3, total_steps, "SMDエクスポート", "\u2717 失敗")
+            self._write_log(compile_dir, log_lines, start_time)
             self.report({'ERROR'}, "SMDエクスポートに失敗しました")
             return {'CANCELLED'}
+        smd_path = os.path.join(compile_dir, f"{model_name}.smd")
+        smd_detail = ""
+        if os.path.isfile(smd_path):
+            smd_detail = f"{os.path.getsize(smd_path)/1024:.0f} KB"
+        log_step(3, total_steps, "SMDエクスポート", "\u2713", smd_detail)
 
         # Step 3.5: Export VTA (flex animation)
         self._export_flex_vta(context, armature, compile_dir, model_name)
+        vta_path = os.path.join(compile_dir, f"{model_name}_flex.vta")
+        if os.path.isfile(vta_path):
+            log_lines.append(f"  VTAエクスポート: {os.path.getsize(vta_path)/1024:.0f} KB")
 
         # Step 4: Export Proportion Trick SMDs
-        self.report({'INFO'}, "Proportion Trick SMD生成...")
+        log_step(4, total_steps, "Proportion Trick SMD生成")
         self._export_proportion_smds(context, armature, compile_dir)
+        log_step(4, total_steps, "Proportion Trick SMD生成", "\u2713")
 
         # Step 5: Material conversion
-        self.report({'INFO'}, "マテリアル変換...")
+        log_step(5, total_steps, "マテリアル変換")
         try:
             result = bpy.ops.vrm2gmod.material_convert()
             if result != {'FINISHED'}:
-                self.report({'WARNING'}, "マテリアル変換で一部エラーが発生しました")
+                log_step(5, total_steps, "マテリアル変換", "\u26a0 一部エラー")
+            else:
+                log_step(5, total_steps, "マテリアル変換", "\u2713")
         except Exception as e:
-            self.report({'WARNING'}, f"マテリアル変換エラー（続行）: {str(e)}")
+            log_step(5, total_steps, "マテリアル変換", f"\u26a0 {e}")
 
         # Step 6: Physics model generation / export
-        self.report({'INFO'}, "物理モデル生成...")
+        log_step(6, total_steps, "物理モデル生成")
         phys_collection = bpy.data.collections.get("Physics")
         if phys_collection and phys_collection.objects:
-            # Physics objects already exist (re-export case) — just export SMD
             self._export_physics_smd(context, armature, compile_dir)
         else:
-            # Generate physics from scratch (first conversion)
             try:
                 result = bpy.ops.vrm2gmod.physics_generate()
                 if result == {'FINISHED'}:
                     self._export_physics_smd(context, armature, compile_dir)
             except Exception as e:
-                self.report({'WARNING'},
-                            f"物理モデル生成エラー（続行）: {str(e)}")
+                log_step(6, total_steps, "物理モデル生成", f"\u26a0 {e}")
+        log_step(6, total_steps, "物理モデル生成", "\u2713")
 
         # Step 7: QC generation
-        self.report({'INFO'}, "QCファイル生成...")
+        log_step(7, total_steps, "QCファイル生成")
         try:
             result = bpy.ops.vrm2gmod.qc_generate()
             if result != {'FINISHED'}:
-                self.report({'WARNING'}, "QCファイル生成に失敗しました（続行）")
+                log_step(7, total_steps, "QCファイル生成", "\u26a0 失敗")
+            else:
+                log_step(7, total_steps, "QCファイル生成", "\u2713")
         except Exception as e:
-            self.report({'WARNING'}, f"QCファイル生成エラー（続行）: {str(e)}")
+            log_step(7, total_steps, "QCファイル生成", f"\u26a0 {e}")
 
-        # Save .blend
-        self.report({'INFO'}, ".blend ファイルを保存中...")
-        blend_path = os.path.join(compile_dir, f"{model_name}.blend")
-        try:
-            bpy.ops.wm.save_as_mainfile(filepath=blend_path, copy=True)
-            self.report({'INFO'}, f".blend 保存完了: {blend_path}")
-        except Exception as e:
-            self.report({'WARNING'}, f".blend 保存エラー（続行）: {str(e)}")
+        props = context.scene.vrm2gmod
+
+        # Save post-conversion .blend (if enabled)
+        if props.save_after_convert:
+            blend_path = os.path.join(compile_dir, f"{model_name}.blend")
+            try:
+                bpy.ops.wm.save_as_mainfile(filepath=blend_path, copy=True)
+                log_lines.append(f"  .blend保存(変換後): {blend_path}")
+            except Exception as e:
+                log_lines.append(f"  .blend保存エラー: {e}")
 
         # Step 8: Compile with studiomdl (if enabled)
-        props = context.scene.vrm2gmod
         if props.auto_compile:
-            self.report({'INFO'}, "MDLコンパイル...")
+            log_step(8, total_steps, "MDLコンパイル")
             compile_ok = self._compile(context, compile_dir, model_name, models_dir)
-            if not compile_ok:
+            if compile_ok:
+                # Verify output files
+                file_results = verify_output_files(models_dir, model_name)
+                for fname, status, detail in file_results:
+                    log_lines.append(f"  {fname}: {status} - {detail}")
+                missing = [f for f, s, _ in file_results if s != 'OK']
+                if missing:
+                    log_step(8, total_steps, "MDLコンパイル", "\u26a0",
+                             f"{len(missing)}ファイル問題あり")
+                else:
+                    log_step(8, total_steps, "MDLコンパイル", "\u2713")
+            else:
+                log_step(8, total_steps, "MDLコンパイル", "\u2717 失敗")
                 self.report({'WARNING'},
                             "MDLコンパイルに失敗しました。"
                             "studiomdl.exeのパスを確認するか、"
                             "Crowbarで手動コンパイルしてください")
         else:
-            self.report({'INFO'}, "自動コンパイルはスキップ")
+            log_step(8, total_steps, "自動コンパイル", "スキップ")
+
+        # Generate torso model (zombie NPC only, if enabled)
+        if (props.model_type == 'NPC'
+                and getattr(props, 'generate_torso', False)
+                and props.npc_class in (
+                    'ZOMBIE', 'ZOMBIE_FAST', 'ZOMBIE_POISON', 'ZOMBINE')):
+            from ..utils.torso_split import generate_torso_model
+            mesh_obj = None
+            for obj in context.view_layer.objects:
+                try:
+                    if obj.type == 'MESH' and obj.parent == armature:
+                        mesh_obj = obj
+                        break
+                except ReferenceError:
+                    continue
+            if mesh_obj:
+                naming_mode = getattr(props, 'material_naming', 'SEQUENTIAL')
+                torso_smd = generate_torso_model(
+                    armature, mesh_obj, model_name, compile_dir,
+                    model_dir=model_subdir, naming_mode=naming_mode)
+                if torso_smd:
+                    log_lines.append(
+                        f"  トルソモデル生成: {model_name}_torso.smd")
+                    # Compile torso if auto_compile is on
+                    if props.auto_compile:
+                        torso_name = f"{model_name}_torso"
+                        torso_models = os.path.join(
+                            output_base, "models", model_subdir,
+                            model_name)
+                        torso_ok = self._compile(
+                            context, compile_dir, torso_name,
+                            torso_models, output_subdir_name=model_name)
+                        if torso_ok:
+                            log_lines.append(
+                                "  トルソMDLコンパイル: OK")
+                        else:
+                            log_lines.append(
+                                "  トルソMDLコンパイル: 失敗")
+                else:
+                    log_lines.append("  トルソモデル生成: スキップ（上半身頂点なし）")
 
         # Generate Lua
-        self._generate_lua(output_base, model_name)
+        self._generate_lua(context, output_base, model_name)
 
         # Copy to GMod addons (if enabled)
         if props.copy_to_gmod:
@@ -368,7 +491,24 @@ class _ConvertMixin:
         # Run post-conversion diagnostics
         self._run_diagnostics(context, armature, model_name)
 
+        # Write conversion log
+        self._write_log(compile_dir, log_lines, start_time)
+
         return {'FINISHED'}
+
+    def _write_log(self, compile_dir, log_lines, start_time):
+        """Write conversion log to a text file."""
+        try:
+            elapsed = time.time() - start_time
+            log_path = os.path.join(compile_dir, "conversion_log.txt")
+            with open(log_path, 'w', encoding='utf-8') as f:
+                f.write("=== VRM2GmodPlayermodel Conversion Log ===\n")
+                f.write(f"Date: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+                f.write(f"Elapsed: {elapsed:.1f}s\n\n")
+                for line in log_lines:
+                    f.write(line + "\n")
+        except Exception:
+            pass  # Log writing failure is non-critical
 
     def _run_diagnostics(self, context, armature, model_name):
         """Run post-conversion diagnostics and store results."""
@@ -404,6 +544,20 @@ class _ConvertMixin:
             else:
                 self.report({'INFO'}, "診断レポート: 問題なし")
 
+            # P4 Phase1: bone length ratio diagnostics (Proportion Trick sanity).
+            # Flags bones whose VRM/male_07 length is outside [50%, 200%].
+            try:
+                from ..utils.smd_export import compute_bone_length_ratios
+                for name, vrm_len, m07_len, ratio in \
+                        compute_bone_length_ratios(armature):
+                    if ratio < 0.5 or ratio > 2.0:
+                        self.report(
+                            {'WARNING'},
+                            f"骨長比異常 {name}: VRM/male_07 = "
+                            f"{ratio * 100:.0f}% ({vrm_len:.1f}/{m07_len:.1f} SU)")
+            except Exception as e:
+                self.report({'WARNING'}, f"骨長比診断エラー（続行）: {e}")
+
         except Exception as e:
             self.report({'WARNING'}, f"診断レポートエラー（続行）: {e}")
 
@@ -418,16 +572,35 @@ class VRM2GMOD_OT_ConvertFull(_ConvertMixin, Operator):
 
     @classmethod
     def poll(cls, context):
+        # ABAUTO mode: just need meshes (no armature required)
+        props = context.scene.vrm2gmod
+        if props.model_type == 'ABAUTO':
+            return any(obj.type == 'MESH' for obj in context.scene.objects)
         return find_armature(context) is not None
 
     def execute(self, context):
+        props = context.scene.vrm2gmod
+        model_type = props.model_type
+        is_abauto = (model_type == 'ABAUTO')
+
         armature = find_armature(context)
-        if not armature:
+        if not armature and not is_abauto:
             self.report({'ERROR'}, "アーマチュアが見つかりません")
             return {'CANCELLED'}
 
-        props = context.scene.vrm2gmod
-        model_name = props.model_name.lower().replace(' ', '_')
+        model_name = sanitize_name(props.model_name) or "my_model"
+
+        # ── Step 0: Disable VRM/VRC/MMD special materials ──
+        # MToon etc. wrap textures in group nodes that Source Engine
+        # export cannot access.  Converting to Principled BSDF makes
+        # base textures directly available.
+        converted_mats = disable_vrm_mtoon_materials()
+        if converted_mats:
+            self.report(
+                {'INFO'},
+                f"VRM/VRCマテリアル変換: {len(converted_mats)}個を"
+                f"Principled BSDFに変換 ({', '.join(converted_mats[:3])}"
+                f"{'...' if len(converted_mats) > 3 else ''})")
 
         # Validate output path
         output_base = bpy.path.abspath(props.output_path)
@@ -437,36 +610,108 @@ class VRM2GMOD_OT_ConvertFull(_ConvertMixin, Operator):
                 "vrm2gmod_output")
 
         compile_dir = os.path.join(output_base, "compile")
-        models_dir = os.path.join(output_base, "models", "player", model_name)
+
+        # Determine model subdirectory based on model_type
+        if model_type == 'NPC':
+            npc_cfg = NPC_CLASS_CONFIG.get(props.npc_class, {})
+            model_subdir = npc_cfg.get("model_dir", "npc")
+        else:
+            model_subdir = "player"
+
+        models_dir = os.path.join(
+            output_base, "models", model_subdir, model_name)
         materials_dir = os.path.join(
-            output_base, "materials", "models", "player", model_name)
+            output_base, "materials", "models", model_subdir, model_name)
         os.makedirs(compile_dir, exist_ok=True)
         os.makedirs(models_dir, exist_ok=True)
         os.makedirs(materials_dir, exist_ok=True)
 
-        # Step 1: Bone remapping
-        self.report({'INFO'}, "Step 1/8: ボーンリマッピング...")
-        result = bpy.ops.vrm2gmod.bone_remap()
-        if result != {'FINISHED'}:
-            self.report({'ERROR'}, "ボーンリマッピングに失敗しました")
-            return {'CANCELLED'}
+        # Save pre-conversion .blend (original state, before any modifications)
+        if props.save_before_convert:
+            before_path = os.path.join(
+                compile_dir, f"{model_name}_original.blend")
+            try:
+                bpy.ops.wm.save_as_mainfile(
+                    filepath=before_path, copy=True)
+            except Exception:
+                pass  # Non-critical — don't block conversion
 
-        # Step 2: Mesh preparation
-        self.report({'INFO'}, "Step 2/8: メッシュ準備...")
-        result = bpy.ops.vrm2gmod.mesh_prepare()
-        if result != {'FINISHED'}:
-            self.report({'ERROR'}, "メッシュ準備に失敗しました")
-            return {'CANCELLED'}
+        if is_abauto:
+            # ── 超アバウトモード: auto_rig → mesh_prepare → export ──
+            self.report({'INFO'}, "Step 1/8: 超アバウト リグ生成...")
+            result = bpy.ops.vrm2gmod.auto_rig()
+            if result != {'FINISHED'}:
+                self.report({'ERROR'}, "超アバウトリグ生成に失敗しました")
+                return {'CANCELLED'}
 
-        # Refresh references after mesh_prepare
-        context.view_layer.update()
-        armature = find_armature(context)
-        if not armature:
-            self.report({'ERROR'}, "メッシュ準備後にアーマチュアが見つかりません")
-            return {'CANCELLED'}
+            # Step 2: Mesh preparation
+            self.report({'INFO'}, "Step 2/8: メッシュ準備...")
+            result = bpy.ops.vrm2gmod.mesh_prepare()
+            if result != {'FINISHED'}:
+                self.report({'ERROR'}, "メッシュ準備に失敗しました")
+                return {'CANCELLED'}
 
-        # Step 2.5: A-pose conversion
-        self.report({'INFO'}, "Step 2.5: A-pose変換...")
+            # Refresh references
+            context.view_layer.update()
+            armature = find_armature(context)
+            if not armature:
+                self.report({'ERROR'}, "リグ生成後にアーマチュアが見つかりません")
+                return {'CANCELLED'}
+
+            # Skip A-pose (non-humanoid has no VRM pose to fix)
+            self.report({'INFO'}, "Step 2.5: A-pose変換 → スキップ（超アバウト）")
+
+        else:
+            # ── Standard mode: bone_remap → mesh_prepare → A-pose ──
+            if not armature:
+                self.report({'ERROR'}, "アーマチュアが見つかりません")
+                return {'CANCELLED'}
+
+            # Step 1: Bone remapping
+            self.report({'INFO'}, "Step 1/8: ボーンリマッピング...")
+            result = bpy.ops.vrm2gmod.bone_remap()
+            if result != {'FINISHED'}:
+                self.report({'ERROR'}, "ボーンリマッピングに失敗しました")
+                return {'CANCELLED'}
+
+            # Step 2: Mesh preparation
+            self.report({'INFO'}, "Step 2/8: メッシュ準備...")
+            result = bpy.ops.vrm2gmod.mesh_prepare()
+            if result != {'FINISHED'}:
+                self.report({'ERROR'}, "メッシュ準備に失敗しました")
+                return {'CANCELLED'}
+
+            # Refresh references after mesh_prepare
+            context.view_layer.update()
+            armature = find_armature(context)
+            if not armature:
+                self.report({'ERROR'},
+                            "メッシュ準備後にアーマチュアが見つかりません")
+                return {'CANCELLED'}
+
+            # Step 2.5: A-pose conversion
+            self.report({'INFO'}, "Step 2.5: A-pose変換...")
+            mesh_obj = None
+            for obj in context.view_layer.objects:
+                try:
+                    if obj.type == 'MESH' and obj.parent == armature:
+                        mesh_obj = obj
+                        break
+                except ReferenceError:
+                    continue
+
+            try:
+                if mesh_obj:
+                    apply_a_pose(armature, mesh_obj)
+                    self.report({'INFO'}, "A-pose変換完了")
+                else:
+                    self.report({'WARNING'},
+                                "A-pose変換: メッシュが見つかりません（スキップ）")
+            except Exception as e:
+                self.report({'WARNING'},
+                            f"A-pose変換エラー（続行）: {str(e)}")
+
+        # Find mesh for shape key check
         mesh_obj = None
         for obj in context.view_layer.objects:
             try:
@@ -475,16 +720,6 @@ class VRM2GMOD_OT_ConvertFull(_ConvertMixin, Operator):
                     break
             except ReferenceError:
                 continue
-
-        try:
-            if mesh_obj:
-                apply_a_pose(armature, mesh_obj)
-                self.report({'INFO'}, "A-pose変換完了")
-            else:
-                self.report({'WARNING'},
-                            "A-pose変換: メッシュが見つかりません（スキップ）")
-        except Exception as e:
-            self.report({'WARNING'}, f"A-pose変換エラー（続行）: {str(e)}")
 
         # Auto-enable flex export if model has shape keys
         if (mesh_obj and not props.export_flex
@@ -537,16 +772,24 @@ class VRM2GMOD_OT_ReExport(_ConvertMixin, Operator):
             return {'CANCELLED'}
 
         props = context.scene.vrm2gmod
-        model_name = props.model_name.lower().replace(' ', '_')
+        model_name = sanitize_name(props.model_name) or "my_model"
 
         output_base = bpy.path.abspath(props.output_path)
         if not output_base:
             output_base = self._detect_output_base(model_name)
 
         compile_dir = os.path.join(output_base, "compile")
-        models_dir = os.path.join(output_base, "models", "player", model_name)
+
+        if props.model_type == 'NPC':
+            npc_cfg = NPC_CLASS_CONFIG.get(props.npc_class, {})
+            model_subdir = npc_cfg.get("model_dir", "npc")
+        else:
+            model_subdir = "player"
+
+        models_dir = os.path.join(
+            output_base, "models", model_subdir, model_name)
         materials_dir = os.path.join(
-            output_base, "materials", "models", "player", model_name)
+            output_base, "materials", "models", model_subdir, model_name)
         os.makedirs(compile_dir, exist_ok=True)
         os.makedirs(models_dir, exist_ok=True)
         os.makedirs(materials_dir, exist_ok=True)

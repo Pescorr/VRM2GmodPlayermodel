@@ -41,6 +41,8 @@ EXCLUDE_PATTERNS = [
     "*.pyo",
     ".git",
     ".claude",
+    "_backups",
+    "_archive",
 ]
 
 
@@ -86,12 +88,15 @@ def build_zip(version: str) -> Path:
             elif source.is_dir():
                 for root, dirs, files in os.walk(source):
                     root_path = Path(root)
-                    # __pycache__ を除外
-                    dirs[:] = [d for d in dirs if d not in ("__pycache__", ".git")]
+                    # __pycache__ / _backups 等を除外
+                    dirs[:] = [
+                        d for d in dirs
+                        if d not in ("__pycache__", ".git", ".claude", "_backups", "_archive")
+                    ]
                     for f in files:
                         file_path = root_path / f
                         if not should_exclude(file_path):
-                            rel = file_path.relative_to(PROJECT_DIR)
+                            rel = file_path.relative_to(PROJECT_DIR).as_posix()
                             arcname = f"{ADDON_NAME}/{rel}"
                             zf.write(file_path, arcname)
                             file_count += 1

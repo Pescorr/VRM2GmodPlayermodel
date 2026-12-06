@@ -524,6 +524,95 @@ INCLUDEMODEL_PATHS_FEMALE: list[str] = [
 INCLUDEMODEL_PATHS: list[str] = INCLUDEMODEL_PATHS_MALE
 
 # ---------------------------------------------------------------------------
+# NPC $includemodel animation sets
+# ---------------------------------------------------------------------------
+INCLUDEMODEL_PATHS_NPC_CITIZEN_MALE: list[str] = [
+    "humans/male_shared.mdl",
+    "humans/male_ss.mdl",
+    "humans/male_gestures.mdl",
+    "humans/male_postures.mdl",
+]
+
+INCLUDEMODEL_PATHS_NPC_CITIZEN_FEMALE: list[str] = [
+    "humans/female_shared.mdl",
+    "humans/female_ss.mdl",
+    "humans/female_gestures.mdl",
+    "humans/female_postures.mdl",
+]
+
+INCLUDEMODEL_PATHS_NPC_COMBINE: list[str] = [
+    "combine_soldier_anims.mdl",
+    "humans/male_shared.mdl",
+]
+
+INCLUDEMODEL_PATHS_NPC_METROPOLICE: list[str] = [
+    "Police_animations.mdl",
+    "Police_ss.mdl",
+    "humans/male_shared.mdl",
+]
+
+INCLUDEMODEL_PATHS_NPC_ZOMBIE: list[str] = [
+    "zombie\\zmanims.mdl",
+]
+
+# ---------------------------------------------------------------------------
+# NPC Class Configuration
+# Centralized mapping from npc_class enum to engine class, animation set, etc.
+# ---------------------------------------------------------------------------
+NPC_CLASS_CONFIG: dict[str, dict] = {
+    "CITIZEN": {
+        "class": "npc_citizen",
+        "includes_male": INCLUDEMODEL_PATHS_NPC_CITIZEN_MALE,
+        "includes_female": INCLUDEMODEL_PATHS_NPC_CITIZEN_FEMALE,
+        "squad": "citizens",
+        "model_dir": "npc",
+        "body_type_selectable": True,
+    },
+    "COMBINE": {
+        "class": "npc_combine_s",
+        "includes": INCLUDEMODEL_PATHS_NPC_COMBINE,
+        "squad": "combine",
+        "model_dir": "npc",
+        "body_type_selectable": False,
+    },
+    "METROPOLICE": {
+        "class": "npc_metropolice",
+        "includes": INCLUDEMODEL_PATHS_NPC_METROPOLICE,
+        "squad": "combine",
+        "model_dir": "npc",
+        "body_type_selectable": False,
+    },
+    "ZOMBIE": {
+        "class": "npc_zombie",
+        "includes": INCLUDEMODEL_PATHS_NPC_ZOMBIE,
+        "squad": "zombies",
+        "model_dir": "zombie",
+        "body_type_selectable": False,
+    },
+    "ZOMBIE_FAST": {
+        "class": "npc_fastzombie",
+        "includes": INCLUDEMODEL_PATHS_NPC_ZOMBIE,
+        "squad": "zombies",
+        "model_dir": "zombie",
+        "body_type_selectable": False,
+    },
+    "ZOMBIE_POISON": {
+        "class": "npc_poisonzombie",
+        "includes": INCLUDEMODEL_PATHS_NPC_ZOMBIE,
+        "squad": "poison",
+        "model_dir": "zombie",
+        "body_type_selectable": False,
+    },
+    "ZOMBINE": {
+        "class": "npc_zombine",
+        "includes": INCLUDEMODEL_PATHS_NPC_ZOMBIE,
+        "squad": "zombies",
+        "model_dir": "zombie",
+        "body_type_selectable": False,
+    },
+}
+
+# ---------------------------------------------------------------------------
 # male_07 Reference Skeleton Positions
 # Standard ValveBiped bone positions from HL2 male_07 citizen model.
 # Used for Proportion Trick: reference.smd generation.

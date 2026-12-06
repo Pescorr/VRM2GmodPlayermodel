@@ -1,9 +1,9 @@
 schema_version = "1.0.0"
 
 id = "vrm2gmod_playermodel"
-version = "0.1.0"
+version = "0.2.0"
 name = "VRM to GMod Playermodel"
-tagline = "Convert VRM models to Garry's Mod playermodels with one click"
+tagline = "Convert VRM/VRC/3D models to Garry's Mod playermodels & NPCs"
 maintainer = "Pescorr"
 type = "add-on"
 

@@ -1,6 +1,6 @@
 import bpy
 from bpy.types import AddonPreferences
-from bpy.props import StringProperty
+from bpy.props import StringProperty, IntProperty
 
 
 class VRM2GmodPreferences(AddonPreferences):
@@ -18,6 +18,16 @@ class VRM2GmodPreferences(AddonPreferences):
         description="studiomdl.exe の絶対パス（MDLコンパイルに使用）",
         subtype='FILE_PATH',
         default="",
+    )
+
+    # P3: MDLコンパイルのタイムアウトをユーザーが設定可能にする
+    studiomdl_timeout: IntProperty(
+        name="MDLコンパイルタイムアウト(秒)",
+        description=(
+            "studiomdl.exe のコンパイル待機上限。"
+            "大規模モデル（数十万ポリ）では600〜1800に増やす"
+        ),
+        default=600, min=30, max=3600,
     )
 
     gmod_addons_path: StringProperty(
@@ -39,14 +49,16 @@ class VRM2GmodPreferences(AddonPreferences):
         layout.label(text="外部ツール設定", icon='PREFERENCES')
         layout.prop(self, "vtfcmd_path")
         layout.prop(self, "studiomdl_path")
+        layout.prop(self, "studiomdl_timeout")   # P3: タイムアウト設定
         layout.separator()
         layout.label(text="出力設定", icon='EXPORT')
         layout.prop(self, "gmod_addons_path")
         layout.prop(self, "default_output_path")
 
 
-def get_preferences() -> VRM2GmodPreferences:
-    return bpy.context.preferences.addons[__package__].preferences
+def get_preferences(context=None) -> VRM2GmodPreferences:
+    ctx = context if context is not None else bpy.context
+    return ctx.preferences.addons[__package__].preferences
 
 
 classes = (VRM2GmodPreferences,)

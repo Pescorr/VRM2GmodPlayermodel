@@ -545,7 +545,54 @@ class VRM2GMOD_OT_BoneRemap(Operator):
                 removed_count += 1
 
         bpy.ops.object.mode_set(mode='OBJECT')
+
+        # P2対策A: 未割当頂点を最近傍ValveBiped骨に強制割当
+        props = getattr(bpy.context.scene, 'vrm2gmod', None)
+        if getattr(props, 'force_assign_unweighted', True):
+            unweighted = self._force_assign_unweighted_vertices(armature, mesh_objects)
+            if unweighted > 0:
+                print(f"[VRM2GMod] bone_remap: 未割当頂点 {unweighted}件を強制割当")
+
         return removed_count
+
+    def _force_assign_unweighted_vertices(self, armature, mesh_objects):
+        """Force-assign vertices with no bone weight to nearest ValveBiped bone.
+
+        Called after all VRM-specific bones are removed and weights transferred.
+        Catches any vertices that ended up with zero total weight due to
+        incomplete merge_vertex_groups (e.g., source VG had no vertex membership).
+        """
+        vb_bones = {name: bone for name, bone in armature.data.bones.items()
+                    if name.startswith("ValveBiped.")}
+        if not vb_bones:
+            return 0
+
+        arm_mat = armature.matrix_world
+        bone_positions = {name: (arm_mat @ bone.head_local)
+                          for name, bone in vb_bones.items()}
+
+        unweighted_count = 0
+        for mesh_obj in mesh_objects:
+            mesh_mat = mesh_obj.matrix_world
+            vg_map = {vg.name: vg for vg in mesh_obj.vertex_groups}
+
+            for vert in mesh_obj.data.vertices:
+                if any(g.weight > 0.001 for g in vert.groups):
+                    continue
+
+                vert_world = mesh_mat @ vert.co
+                nearest_name = min(
+                    bone_positions.keys(),
+                    key=lambda bname: (vert_world - bone_positions[bname]).length,
+                )
+                vg = vg_map.get(nearest_name)
+                if vg is None:
+                    vg = mesh_obj.vertex_groups.new(name=nearest_name)
+                    vg_map[nearest_name] = vg
+                vg.add([vert.index], 1.0, 'REPLACE')
+                unweighted_count += 1
+
+        return unweighted_count
 
     def _find_nearest_valvebiped_parent(self, armature, bone_name):
         """Walk up the bone hierarchy to find the nearest ValveBiped parent bone."""

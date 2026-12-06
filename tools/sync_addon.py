@@ -32,7 +32,7 @@ SYNC_ITEMS = [
 ]
 
 # __pycache__ 等を除外
-EXCLUDE_DIRS = {"__pycache__", ".git", ".claude", "dist", "test_output", "reference"}
+EXCLUDE_DIRS = {"__pycache__", ".git", ".claude", "_backups", "_archive", "dist", "test_output", "reference"}
 
 
 def sync_to(target_dir: Path, dry_run: bool = False):

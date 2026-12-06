@@ -161,7 +161,7 @@ def _try_vrm1_mapping(ext) -> dict[str, str]:
                 mapping[camel_name] = bone_name
 
     except (AttributeError, TypeError) as e:
-        print(f"[VRM2Gmod] VRM 1.0 mapping extraction error: {e}")
+        print(f"[VRM2GmodPlayermodel] VRM 1.0 mapping extraction error: {e}")
 
     return mapping
 
@@ -198,7 +198,7 @@ def _try_vrm0_mapping(ext) -> dict[str, str]:
                 mapping[vrm_name] = bone_name
 
     except (AttributeError, TypeError) as e:
-        print(f"[VRM2Gmod] VRM 0.x mapping extraction error: {e}")
+        print(f"[VRM2GmodPlayermodel] VRM 0.x mapping extraction error: {e}")
 
     return mapping
 
