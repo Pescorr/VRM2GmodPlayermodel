@@ -253,7 +253,21 @@ def write_physics_smd(filepath, armature, phys_objects):
     return True
 
 
-def write_proportions_smd(filepath, armature):
+def _arm_spread_offsets(arm_spread_deg):
+    """Extra UpperArm rotation (bone-local Z, same sign both sides).
+
+    Verified in HLMV (Thalion, walk_all): +Z on both UpperArms spreads the
+    arms outward in every animation via the Proportion Trick delta.
+    """
+    if not arm_spread_deg:
+        return {}
+    a = math.radians(arm_spread_deg)
+    rot = Matrix.Rotation(a, 3, 'Z')
+    return {"ValveBiped.Bip01_L_UpperArm": rot,
+            "ValveBiped.Bip01_R_UpperArm": rot}
+
+
+def write_proportions_smd(filepath, armature, arm_spread_deg=0.0):
     """Export proportions.smd for the Proportion Trick.
 
     Contains the model's skeleton with PROJECTED transforms: male_07 bone
@@ -285,9 +299,10 @@ def write_proportions_smd(filepath, armature):
         f.write("version 1\n")
         _write_nodes_ordered(f, ordered_bones, bone_idx)
 
-        # ★ Projected skeleton with scaled arm helpers
+        # ★ Projected skeleton with scaled arm helpers (+ optional arm spread)
         _write_skeleton_projected(f, ordered_bones, bone_idx, armature,
-                                  helper_scales=helper_scales)
+                                  helper_scales=helper_scales,
+                                  rot_offsets=_arm_spread_offsets(arm_spread_deg))
 
         f.write("triangles\n")
         f.write("end\n")
@@ -854,7 +869,8 @@ def _estimate_root_position(root_bone, ordered_bones, bone_idx):
 
 
 def _write_skeleton_projected(f, ordered_bones, bone_idx, armature,
-                              helper_scales=None, num_extra_frames=0):
+                              helper_scales=None, num_extra_frames=0,
+                              rot_offsets=None):
     """Write skeleton section using VRM bone lengths along male_07 directions.
 
     For each real bone (present in armature):
@@ -953,6 +969,11 @@ def _write_skeleton_projected(f, ordered_bones, bone_idx, armature,
             pz = ref_pos[2] * scale
         else:
             px, py, pz = ref_pos
+
+        if rot_offsets and bone_name in rot_offsets:
+            # Post-multiply = rotate in the bone's local frame
+            m = Euler(ref_rot, 'XYZ').to_matrix() @ rot_offsets[bone_name]
+            ref_rot = tuple(m.to_euler('XYZ'))
 
         bone_lines.append(
             f"{smd_idx} "

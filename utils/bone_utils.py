@@ -15,6 +15,39 @@ def find_armature(context: bpy.types.Context) -> Optional[bpy.types.Object]:
     return None
 
 
+def is_physics_object(obj) -> bool:
+    """Collision boxes made by physics_generate (Physics collection / phys_*)."""
+    if obj.name.startswith("phys_"):
+        return True
+    return any(c.name == "Physics" for c in obj.users_collection)
+
+
+def find_body_mesh(context, armature) -> Optional[bpy.types.Object]:
+    """The mesh to export for this armature.
+
+    Converted .blend files also hold ~17 physics boxes parented to the
+    armature, and some keep the body unparented but deformed through an
+    Armature modifier. Taking "the first mesh child" therefore exported a
+    physics box (seen on usaginikuv2, 2026-12-11). Prefer the largest
+    non-physics mesh that is parented to, or deformed by, the armature.
+    """
+    best, best_verts = None, -1
+    for obj in context.view_layer.objects:
+        try:
+            if obj.type != 'MESH' or is_physics_object(obj):
+                continue
+            linked = obj.parent == armature or any(
+                m.type == 'ARMATURE' and m.object == armature for m in obj.modifiers)
+            if not linked:
+                continue
+            n = len(obj.data.vertices)
+            if n > best_verts:
+                best, best_verts = obj, n
+        except ReferenceError:
+            continue
+    return best
+
+
 def get_vrm_humanoid_mapping(armature: bpy.types.Object) -> dict[str, str]:
     """Extract VRM humanoid bone mapping from the armature's custom properties.
 
@@ -27,10 +60,14 @@ def get_vrm_humanoid_mapping(armature: bpy.types.Object) -> dict[str, str]:
     """
     existing_bones = {bone.name for bone in armature.data.bones}
 
-    # Step 1: Try VRM metadata first
-    vrm_mapping = {}
+    # Step 1: Unity humanoid map stored by import_unitypackage, else VRM metadata
+    vrm_mapping = get_unity_humanoid_mapping(armature)
     ext = getattr(armature.data, 'vrm_addon_extension', None)
-    if ext is not None:
+    if vrm_mapping:
+        stale = [k for k, v in vrm_mapping.items() if v not in existing_bones]
+        for k in stale:
+            del vrm_mapping[k]
+    elif ext is not None:
         vrm_mapping = _try_vrm1_mapping(ext) or _try_vrm0_mapping(ext) or {}
         # Remove entries pointing to bones that no longer exist in the armature
         # (common when .blend was saved after bone renaming)
@@ -49,6 +86,31 @@ def get_vrm_humanoid_mapping(armature: bpy.types.Object) -> dict[str, str]:
             already_mapped_bones.add(value)
 
     return vrm_mapping
+
+
+UNITY_HUMAN_PROP = "vrm2gmod_unity_human"
+
+
+def unity_human_to_key(human_name: str) -> str:
+    """Unity humanName → internal VRM0-style key.
+
+    "Left Thumb Proximal" → "leftThumbProximal", "LeftUpperLeg" → "leftUpperLeg".
+    """
+    s = human_name.replace(" ", "")
+    return s[:1].lower() + s[1:]
+
+
+def get_unity_humanoid_mapping(armature: bpy.types.Object) -> dict[str, str]:
+    """Read the {internal key: blender bone} map saved from a Unity .meta."""
+    import json
+    raw = armature.data.get(UNITY_HUMAN_PROP)
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return {k: v for k, v in data.items() if isinstance(v, str)}
 
 
 def _try_vrm1_mapping(ext) -> dict[str, str]:
@@ -775,6 +837,25 @@ def _generic_patterns() -> dict[str, str]:
     }
 
 
+def vg_weight(vert, vg) -> float:
+    """Weight of *vert* in vertex group *vg*, 0.0 if not a member.
+
+    VertexGroup.weight() raises for non-members and Blender also prints
+    "Error: Vertex not in group" each time — >100k lines per conversion.
+    Reading vert.groups is silent (and faster).
+    """
+    index = vg.index
+    for g in vert.groups:
+        if g.group == index:
+            return g.weight
+    return 0.0
+
+
+def add_weight(vert, vg, amount):
+    """Add *amount* to the vertex's weight in *vg* (creating membership)."""
+    vg.add([vert.index], vg_weight(vert, vg) + amount, 'REPLACE')
+
+
 def merge_vertex_groups(obj: bpy.types.Object, source_name: str, target_name: str):
     """Merge source vertex group into target vertex group, then remove source."""
     source_vg = obj.vertex_groups.get(source_name)
@@ -790,18 +871,9 @@ def merge_vertex_groups(obj: bpy.types.Object, source_name: str, target_name: st
 
     # Add source weights to target
     for vert in obj.data.vertices:
-        source_weight = 0.0
-        try:
-            source_weight = source_vg.weight(vert.index)
-        except RuntimeError:
-            pass
-
+        source_weight = vg_weight(vert, source_vg)
         if source_weight > 0:
-            try:
-                existing = target_vg.weight(vert.index)
-                target_vg.add([vert.index], existing + source_weight, 'REPLACE')
-            except RuntimeError:
-                target_vg.add([vert.index], source_weight, 'REPLACE')
+            add_weight(vert, target_vg, source_weight)
 
     obj.vertex_groups.remove(source_vg)
 
@@ -848,10 +920,7 @@ def split_vertex_group_by_distance(
 
     mesh_world = obj.matrix_world
     for vert in obj.data.vertices:
-        try:
-            src_w = source_vg.weight(vert.index)
-        except RuntimeError:
-            continue
+        src_w = vg_weight(vert, source_vg)
         if src_w <= 0:
             continue
 
@@ -870,17 +939,8 @@ def split_vertex_group_by_distance(
         w_b = src_w * (1.0 - ratio_a)
 
         # Add to targets
-        try:
-            existing = vg_a.weight(vert.index)
-            vg_a.add([vert.index], existing + w_a, 'REPLACE')
-        except RuntimeError:
-            vg_a.add([vert.index], w_a, 'REPLACE')
-
-        try:
-            existing = vg_b.weight(vert.index)
-            vg_b.add([vert.index], existing + w_b, 'REPLACE')
-        except RuntimeError:
-            vg_b.add([vert.index], w_b, 'REPLACE')
+        add_weight(vert, vg_a, w_a)
+        add_weight(vert, vg_b, w_b)
 
     obj.vertex_groups.remove(source_vg)
 

@@ -6,7 +6,7 @@ import time
 import bpy
 from bpy.types import Operator
 
-from ..utils.bone_utils import find_armature
+from ..utils.bone_utils import find_armature, find_body_mesh
 from ..utils.material_names import sanitize_name
 from ..utils.material_setup import disable_vrm_mtoon_materials
 from ..utils.pose_correction import apply_a_pose
@@ -23,6 +23,88 @@ from ..data.bone_mapping import NPC_CLASS_CONFIG
 from ..preferences import get_preferences
 
 
+# ------------------------------------------------------------ pipeline choice
+
+# Scene ID property: which pipeline produced this conversion ("V020" / "CURRENT").
+PIPELINE_KEY = "vrm2gmod_pipeline"
+
+
+def resolve_pipeline(context, reexport: bool) -> str:
+    """'V020' (frozen v0.2.0 code in legacy_v020/) or 'CURRENT'.
+
+    AUTO keeps finished models stable: a re-export uses the pipeline that made
+    the .blend. Unstamped .blend files come from v0.2.0 or earlier — except the
+    ones the current code re-exported on 2026-12-11/12 before the stamp
+    existed; those stored an arm-spread angle.
+    """
+    props = context.scene.vrm2gmod
+    mode = getattr(props, "pipeline_version", 'AUTO')
+    if mode != 'AUTO':
+        return mode
+    if not reexport:
+        return 'CURRENT'
+    stamp = context.scene.get(PIPELINE_KEY)
+    if stamp in ('V020', 'CURRENT'):
+        return stamp
+    return 'CURRENT' if props.get("arm_spread_deg") is not None else 'V020'
+
+
+def _run_legacy(op, context, name):
+    """Hand the whole job to the v0.2.0 operator of the same name."""
+    context.scene[PIPELINE_KEY] = 'V020'
+    op.report({'INFO'}, "処理方式: 従来 (v0.2.0)")
+    return getattr(bpy.ops.vrm2gmod_legacy, name)()
+
+
+# ------------------------------------------------------------ log helpers
+
+def _addon_version() -> str:
+    # Extensions take the version from blender_manifest.toml, not bl_info.
+    import sys
+    import addon_utils
+    try:
+        pkg = sys.modules[__package__.rsplit(".", 1)[0]]
+        return ".".join(str(v) for v in addon_utils.module_bl_info(pkg)["version"])
+    except (KeyError, AttributeError, TypeError):
+        return "?"
+
+
+def _scene_stats(context) -> str:
+    """One-line inventory of meshes / verts / shape keys / materials."""
+    meshes = [o for o in context.scene.objects if o.type == 'MESH']
+    verts = sum(len(o.data.vertices) for o in meshes)
+    keys = sum(len(o.data.shape_keys.key_blocks) - 1
+               for o in meshes if o.data.shape_keys)
+    mats = {m.name for o in meshes for m in o.data.materials if m}
+    names = ", ".join(o.name for o in meshes[:12])
+    more = "..." if len(meshes) > 12 else ""
+    return (f"メッシュ{len(meshes)}個 [{names}{more}] / 頂点{verts} / "
+            f"ShapeKey計{keys} / マテリアル{len(mats)}")
+
+
+def _bone_stats(armature) -> str:
+    if not armature:
+        return "(アーマチュアなし)"
+    bones = armature.data.bones
+    vb = sum(1 for b in bones if b.name.startswith("ValveBiped."))
+    return f"ボーン{len(bones)}本 (ValveBiped {vb}本)"
+
+
+def _unity_import_log(context) -> list[str]:
+    import json
+    raw = context.scene.get("vrm2gmod_unity")
+    if not raw:
+        return ["入力経路: VRM/.blend (Unityヒントなし)"]
+    try:
+        hints = json.loads(raw)
+    except ValueError:
+        return ["入力経路: Unity (ヒント読み込み失敗)"]
+    lines = [f"入力経路: Unityパッケージ {os.path.basename(hints.get('package', ''))}"]
+    lines += [f"  {line}" for line in hints.get("log", [])]
+    lines += [f"  ⚠ {w}" for w in hints.get("warnings", [])]
+    return lines
+
+
 # ------------------------------------------------------------------ Mixin
 # Shared helper methods used by both ConvertFull (one-click VRM conversion)
 # and ReExport (re-export from a manually edited .blend).
@@ -36,14 +118,7 @@ class _ConvertMixin:
             if context.mode != 'OBJECT':
                 bpy.ops.object.mode_set(mode='OBJECT')
 
-            mesh_obj = None
-            for obj in context.view_layer.objects:
-                try:
-                    if obj.type == 'MESH' and obj.parent == armature:
-                        mesh_obj = obj
-                        break
-                except ReferenceError:
-                    continue
+            mesh_obj = find_body_mesh(context, armature)
 
             if not mesh_obj:
                 self.report({'WARNING'}, "エクスポート対象のメッシュが見つかりません")
@@ -72,46 +147,22 @@ class _ConvertMixin:
     def _export_flex_vta(self, context, armature, compile_dir, model_name):
         """Export VTA flex animation file if enabled and shape keys exist."""
         props = context.scene.vrm2gmod
+        self._flex_log = []
         if not props.export_flex:
             return
 
-        # Auto-detect shape keys if flex_items is empty
-        if len(props.flex_items) == 0:
-            try:
-                bpy.ops.vrm2gmod.detect_shape_keys()
-            except Exception:
-                pass
+        mesh_obj = find_body_mesh(context, armature)
 
-            # Auto-assign all detected shape keys (recognized → standard,
-            # unknown → CUSTOM). This mirrors the batch script behavior
-            # so the GUI pipeline is fully automatic.
-            if len(props.flex_items) > 0:
-                from ..data.flex_mapping import auto_assign_all
-                for item in props.flex_items:
-                    target, custom_name = auto_assign_all(item.name)
-                    if target != 'NONE' and item.flex_target == 'NONE':
-                        item.flex_target = target
-                        if target == 'CUSTOM':
-                            item.custom_flex_name = custom_name
+        if not mesh_obj:
+            self.report({'WARNING'}, "VTAエクスポート: メッシュが見つかりません")
+            return
+
+        self._select_flexes(context, mesh_obj)
 
         enabled_count = sum(1 for item in props.flex_items
                             if item.flex_target != 'NONE')
         if enabled_count == 0:
             self.report({'INFO'}, "有効なShape Keyがありません。VTAスキップ")
-            return
-
-        # Find mesh
-        mesh_obj = None
-        for obj in context.view_layer.objects:
-            try:
-                if obj.type == 'MESH' and obj.parent == armature:
-                    mesh_obj = obj
-                    break
-            except ReferenceError:
-                continue
-
-        if not mesh_obj:
-            self.report({'WARNING'}, "VTAエクスポート: メッシュが見つかりません")
             return
 
         vta_path = os.path.join(compile_dir, f"{model_name}_flex.vta")
@@ -129,11 +180,109 @@ class _ConvertMixin:
         except Exception as e:
             self.report({'WARNING'}, f"VTAエクスポートエラー（続行）: {str(e)}")
 
+    def _select_flexes(self, context, mesh_obj):
+        """Fit flex_items to the export mesh: ≤96, no duplicates, priorities.
+
+        Re-detects when flex_items is empty, stale (names not on the mesh),
+        or Unity hints exist; otherwise only the user's enabled items are
+        de-duplicated and capped.
+        """
+        import json
+        from ..utils.flex_select import select_flex, format_report
+
+        props = context.scene.vrm2gmod
+        sk = mesh_obj.data.shape_keys
+        if not sk or len(sk.key_blocks) < 2:
+            return
+        mesh_names = [kb.name for kb in sk.key_blocks[1:]]
+        mesh_set = set(mesh_names)
+        hints_raw = context.scene.get("vrm2gmod_unity")
+        hints = {}
+        if hints_raw:
+            try:
+                unity = json.loads(hints_raw)
+                hints = {"visemes": unity.get("visemes"),
+                         "blink": unity.get("blink"),
+                         "anim_shapes": unity.get("anim_shapes")}
+            except ValueError:
+                hints = {}
+        try:
+            originals = json.loads(context.scene.get("vrm2gmod_sk_orig", "{}"))
+        except ValueError:
+            originals = {}
+
+        # A saved manual selection survives re-export even when the stored
+        # names predate mesh_prepare's underscore stripping (laguna: 6/48).
+        from ..utils.flex_select import norm_key
+        by_key = {norm_key(n): n for n in mesh_names}
+        enabled = [item for item in props.flex_items if item.flex_target != 'NONE']
+        resolved = {item.name: by_key.get(norm_key(item.name)) for item in enabled}
+        manual_ok = (bool(enabled) and not hints
+                     and all(v is not None for v in resolved.values()))
+        auto = not manual_ok
+        if auto:
+            names = mesh_names
+        else:
+            for item in enabled:  # re-point items to the mesh's current names
+                item.name = resolved[item.name] or item.name
+            names = [item.name for item in props.flex_items
+                     if item.flex_target != 'NONE' and item.name in mesh_set]
+
+        plan = select_flex(names, originals, hints)
+        kept = {e["shape"]: e for e in plan["kept"]}
+
+        if auto:
+            props.flex_items.clear()
+            for name in mesh_names:
+                item = props.flex_items.add()
+                item.name = name
+                item.flex_target = 'NONE'
+        for item in props.flex_items:
+            e = kept.get(item.name)
+            if e is None:
+                item.flex_target = 'NONE'
+            elif e["flex_target"] == 'CUSTOM':
+                item.flex_target = 'CUSTOM'
+                item.custom_flex_name = e["flex_name"]
+            else:
+                item.flex_target = e["flex_target"]
+            item.is_standard = bool(e and e["priority"] in (0, 2))
+
+        mode = "自動選択" if auto else "手動選択を整理"
+        self._flex_log = [f"  Flexモード: {mode}"
+                          f"{' (Unityヒントあり)' if hints else ''}"]
+        self._flex_log += format_report(plan)
+        for line in self._flex_log:
+            self.report({'INFO'}, line.strip())
+
+    def _decide_arm_spread(self, context, armature):
+        """TYPE_A / TYPE_B: measure arm/torso penetration and store the angle."""
+        props = context.scene.vrm2gmod
+        mode = getattr(props, 'arm_spread_mode', 'OFF')
+        if mode == 'OFF':
+            return ["  腕の開き補正: なし（OFF）"]
+        if mode == 'MANUAL':
+            return [f"  腕の開き補正: {props.arm_spread_deg:.1f}°（手動）"]
+        mesh_obj = find_body_mesh(context, armature)
+        if mesh_obj is None:
+            return ["  腕の開き補正: メッシュなしのためスキップ"]
+        try:
+            from ..utils.arm_clearance import measure, format_report
+            result = measure(armature, mesh_obj, method=mode)
+        except Exception as e:  # measurement must never block export
+            props.arm_spread_deg = 0.0
+            return [f"  腕の開き補正: 測定エラーのため0° ({e})"]
+        props.arm_spread_deg = result["spread"]
+        return format_report(result)
+
     def _export_proportion_smds(self, context, armature, compile_dir):
         """Export SMDs for the Proportion Trick."""
         try:
             prop_path = os.path.join(compile_dir, "proportions.smd")
-            ok = write_proportions_smd(prop_path, armature)
+            spread = 0.0
+            if getattr(context.scene.vrm2gmod, 'arm_spread_mode', 'OFF') != 'OFF':
+                spread = context.scene.vrm2gmod.arm_spread_deg
+            ok = write_proportions_smd(prop_path, armature, arm_spread_deg=spread)
             if ok:
                 self.report({'INFO'}, "proportions.smd 生成成功")
             else:
@@ -218,6 +367,14 @@ class _ConvertMixin:
         success, log = compile_model(
             studiomdl_path, qc_path, game_dir,
             timeout=studiomdl_timeout)
+        self._last_compile_output = log
+        try:
+            out_path = os.path.join(compile_dir, f"studiomdl_output_{model_name}.txt")
+            with open(out_path, 'w', encoding='utf-8') as f:
+                f.write(f"cmd: {studiomdl_path} -game {game_dir} -nop4 {qc_path}\n\n")
+                f.write(log)
+        except OSError:
+            pass  # Non-critical
 
         if success:
             self.report({'INFO'}, "MDLコンパイル成功")
@@ -230,11 +387,21 @@ class _ConvertMixin:
                 _subdir = "player"
             out_folder = output_subdir_name or model_name
             studiomdl_output = os.path.join(game_dir, "models", _subdir, out_folder)
+            # Move (not copy): loose files under garrysmod/models override
+            # every addon, so leaving them behind would shadow the user's
+            # existing addon of the same name in game.
+            same_place = (os.path.normcase(os.path.abspath(studiomdl_output))
+                          == os.path.normcase(os.path.abspath(models_dir)))
             for ext in ('.mdl', '.dx90.vtx', '.dx80.vtx', '.sw.vtx', '.vvd', '.phy'):
                 src = os.path.join(studiomdl_output, f"{model_name}{ext}")
-                if os.path.isfile(src):
+                if os.path.isfile(src) and not same_place:
                     dst = os.path.join(models_dir, f"{model_name}{ext}")
-                    shutil.copy2(src, dst)
+                    shutil.move(src, dst)
+            try:
+                if not same_place and not os.listdir(studiomdl_output):
+                    os.rmdir(studiomdl_output)
+            except OSError:
+                pass
         else:
             self.report({'WARNING'}, f"コンパイルエラー:\n{log[-2000:]}")
 
@@ -333,8 +500,9 @@ class _ConvertMixin:
         else:
             model_subdir = "player"
 
-        log_lines = []
-        start_time = time.time()
+        # Steps 0-2.5 (and the Unity import) log into _pre_log before we start
+        log_lines = list(getattr(self, "_pre_log", []))
+        start_time = getattr(self, "_start_time", None) or time.time()
 
         def log_step(step_num, total, label, status="...", detail=""):
             msg = f"[{step_num}/{total}] {label} {status}"
@@ -360,18 +528,23 @@ class _ConvertMixin:
         log_step(3, total_steps, "SMDエクスポート", "\u2713", smd_detail)
 
         # Step 3.5: Export VTA (flex animation)
-        self._export_flex_vta(context, armature, compile_dir, model_name)
         vta_path = os.path.join(compile_dir, f"{model_name}_flex.vta")
+        if os.path.isfile(vta_path):
+            os.remove(vta_path)  # never let a stale VTA from a previous run survive
+        self._export_flex_vta(context, armature, compile_dir, model_name)
+        log_lines.extend(getattr(self, "_flex_log", []))
         if os.path.isfile(vta_path):
             log_lines.append(f"  VTAエクスポート: {os.path.getsize(vta_path)/1024:.0f} KB")
 
         # Step 4: Export Proportion Trick SMDs
         log_step(4, total_steps, "Proportion Trick SMD生成")
+        log_lines.extend(self._decide_arm_spread(context, armature))
         self._export_proportion_smds(context, armature, compile_dir)
         log_step(4, total_steps, "Proportion Trick SMD生成", "\u2713")
 
         # Step 5: Material conversion
         log_step(5, total_steps, "マテリアル変換")
+        context.scene["vrm2gmod_tex_log"] = "[]"
         try:
             result = bpy.ops.vrm2gmod.material_convert()
             if result != {'FINISHED'}:
@@ -380,6 +553,12 @@ class _ConvertMixin:
                 log_step(5, total_steps, "マテリアル変換", "\u2713")
         except Exception as e:
             log_step(5, total_steps, "マテリアル変換", f"\u26a0 {e}")
+
+        import json
+        try:
+            log_lines.extend(json.loads(context.scene.get("vrm2gmod_tex_log", "[]")))
+        except ValueError:
+            pass
 
         # Step 6: Physics model generation / export
         log_step(6, total_steps, "物理モデル生成")
@@ -397,6 +576,9 @@ class _ConvertMixin:
 
         # Step 7: QC generation
         log_step(7, total_steps, "QCファイル生成")
+        qc_path = os.path.join(compile_dir, f"{model_name}.qc")
+        if os.path.isfile(qc_path):
+            os.remove(qc_path)  # a failed generation must never compile a stale QC
         try:
             result = bpy.ops.vrm2gmod.qc_generate()
             if result != {'FINISHED'}:
@@ -406,6 +588,7 @@ class _ConvertMixin:
         except Exception as e:
             log_step(7, total_steps, "QCファイル生成", f"\u26a0 {e}")
 
+        qc_ok = os.path.isfile(qc_path)
         props = context.scene.vrm2gmod
 
         # Save post-conversion .blend (if enabled)
@@ -418,7 +601,9 @@ class _ConvertMixin:
                 log_lines.append(f"  .blend保存エラー: {e}")
 
         # Step 8: Compile with studiomdl (if enabled)
-        if props.auto_compile:
+        if props.auto_compile and not qc_ok:
+            log_step(8, total_steps, "MDLコンパイル", "✗ スキップ（QC生成に失敗）")
+        elif props.auto_compile:
             log_step(8, total_steps, "MDLコンパイル")
             compile_ok = self._compile(context, compile_dir, model_name, models_dir)
             if compile_ok:
@@ -434,6 +619,13 @@ class _ConvertMixin:
                     log_step(8, total_steps, "MDLコンパイル", "\u2713")
             else:
                 log_step(8, total_steps, "MDLコンパイル", "\u2717 失敗")
+                from ..utils.studiomdl_compile import extract_error_lines, analyze_errors
+                out = getattr(self, "_last_compile_output", "")
+                for line in extract_error_lines(out) or out.splitlines()[-10:]:
+                    log_lines.append(f"  studiomdl: {line}")
+                for hint in analyze_errors(out):
+                    log_lines.append(f"  → {hint}")
+                log_lines.append(f"  詳細: studiomdl_output_{model_name}.txt")
                 self.report({'WARNING'},
                             "MDLコンパイルに失敗しました。"
                             "studiomdl.exeのパスを確認するか、"
@@ -447,14 +639,7 @@ class _ConvertMixin:
                 and props.npc_class in (
                     'ZOMBIE', 'ZOMBIE_FAST', 'ZOMBIE_POISON', 'ZOMBINE')):
             from ..utils.torso_split import generate_torso_model
-            mesh_obj = None
-            for obj in context.view_layer.objects:
-                try:
-                    if obj.type == 'MESH' and obj.parent == armature:
-                        mesh_obj = obj
-                        break
-                except ReferenceError:
-                    continue
+            mesh_obj = find_body_mesh(context, armature)
             if mesh_obj:
                 naming_mode = getattr(props, 'material_naming', 'SEQUENTIAL')
                 torso_smd = generate_torso_model(
@@ -491,6 +676,10 @@ class _ConvertMixin:
         # Run post-conversion diagnostics
         self._run_diagnostics(context, armature, model_name)
 
+        # Diagnostics into the log too (they were UI-only before)
+        for d in getattr(props, 'diagnostic_items', []):
+            log_lines.append(f"  診断[{d.level}] {d.message}")
+
         # Write conversion log
         self._write_log(compile_dir, log_lines, start_time)
 
@@ -517,8 +706,8 @@ class _ConvertMixin:
 
             props = context.scene.vrm2gmod
             body_type = getattr(props, 'body_type', 'MALE')
-            mesh_objects = [obj for obj in context.scene.objects
-                            if obj.type == 'MESH' and obj.parent == armature]
+            body = find_body_mesh(context, armature)
+            mesh_objects = [body] if body else []
 
             diag_results = run_diagnostics(
                 armature, mesh_objects, model_name, body_type)
@@ -579,6 +768,9 @@ class VRM2GMOD_OT_ConvertFull(_ConvertMixin, Operator):
         return find_armature(context) is not None
 
     def execute(self, context):
+        if resolve_pipeline(context, reexport=False) == 'V020':
+            return _run_legacy(self, context, "convert_full")
+        context.scene[PIPELINE_KEY] = 'CURRENT'
         props = context.scene.vrm2gmod
         model_type = props.model_type
         is_abauto = (model_type == 'ABAUTO')
@@ -589,6 +781,12 @@ class VRM2GMOD_OT_ConvertFull(_ConvertMixin, Operator):
             return {'CANCELLED'}
 
         model_name = sanitize_name(props.model_name) or "my_model"
+        self._start_time = time.time()
+        self._pre_log = [f"モデル名: {model_name} / 種別: {model_type} / "
+                         f"Blender {bpy.app.version_string} / "
+                         f"アドオン {_addon_version()} / 処理方式: 新方式"]
+        self._pre_log += _unity_import_log(context)
+        self._pre_log.append("[入力] " + _scene_stats(context))
 
         # ── Step 0: Disable VRM/VRC/MMD special materials ──
         # MToon etc. wrap textures in group nodes that Source Engine
@@ -601,6 +799,14 @@ class VRM2GMOD_OT_ConvertFull(_ConvertMixin, Operator):
                 f"VRM/VRCマテリアル変換: {len(converted_mats)}個を"
                 f"Principled BSDFに変換 ({', '.join(converted_mats[:3])}"
                 f"{'...' if len(converted_mats) > 3 else ''})")
+        self._pre_log.append(f"[0] 特殊マテリアル→Principled: {len(converted_mats)}個")
+
+        # ── Step 0.5: Unity package textures (idempotent re-apply) ──
+        if context.scene.get("vrm2gmod_unity"):
+            from ..utils.unity_material import apply_unity_textures_from_scene
+            linked, warns = apply_unity_textures_from_scene(context)
+            self._pre_log.append(f"[0.5] Unityテクスチャ再接続: {len(linked)}件")
+            self._pre_log += [f"  ⚠ {w}" for w in warns]
 
         # Validate output path
         output_base = bpy.path.abspath(props.output_path)
@@ -669,17 +875,27 @@ class VRM2GMOD_OT_ConvertFull(_ConvertMixin, Operator):
 
             # Step 1: Bone remapping
             self.report({'INFO'}, "Step 1/8: ボーンリマッピング...")
+            from ..utils.bone_utils import get_unity_humanoid_mapping
+            src = ("Unity humanoid" if get_unity_humanoid_mapping(armature)
+                   else "VRM/パターン推測")
             result = bpy.ops.vrm2gmod.bone_remap()
             if result != {'FINISHED'}:
                 self.report({'ERROR'}, "ボーンリマッピングに失敗しました")
+                self._pre_log.append(f"[1] ボーンリマップ ✗ 失敗 (対応元: {src})")
+                self._write_log(compile_dir, self._pre_log, self._start_time)
                 return {'CANCELLED'}
+            self._pre_log.append(f"[1] ボーンリマップ ✓ (対応元: {src}) "
+                                 + _bone_stats(find_armature(context)))
 
             # Step 2: Mesh preparation
             self.report({'INFO'}, "Step 2/8: メッシュ準備...")
             result = bpy.ops.vrm2gmod.mesh_prepare()
             if result != {'FINISHED'}:
                 self.report({'ERROR'}, "メッシュ準備に失敗しました")
+                self._pre_log.append("[2] メッシュ準備 ✗ 失敗")
+                self._write_log(compile_dir, self._pre_log, self._start_time)
                 return {'CANCELLED'}
+            self._pre_log.append("[2] メッシュ準備 ✓ " + _scene_stats(context))
 
             # Refresh references after mesh_prepare
             context.view_layer.update()
@@ -691,14 +907,7 @@ class VRM2GMOD_OT_ConvertFull(_ConvertMixin, Operator):
 
             # Step 2.5: A-pose conversion
             self.report({'INFO'}, "Step 2.5: A-pose変換...")
-            mesh_obj = None
-            for obj in context.view_layer.objects:
-                try:
-                    if obj.type == 'MESH' and obj.parent == armature:
-                        mesh_obj = obj
-                        break
-                except ReferenceError:
-                    continue
+            mesh_obj = find_body_mesh(context, armature)
 
             try:
                 if mesh_obj:
@@ -712,14 +921,7 @@ class VRM2GMOD_OT_ConvertFull(_ConvertMixin, Operator):
                             f"A-pose変換エラー（続行）: {str(e)}")
 
         # Find mesh for shape key check
-        mesh_obj = None
-        for obj in context.view_layer.objects:
-            try:
-                if obj.type == 'MESH' and obj.parent == armature:
-                    mesh_obj = obj
-                    break
-            except ReferenceError:
-                continue
+        mesh_obj = find_body_mesh(context, armature)
 
         # Auto-enable flex export if model has shape keys
         if (mesh_obj and not props.export_flex
@@ -771,8 +973,25 @@ class VRM2GMOD_OT_ReExport(_ConvertMixin, Operator):
                         "変換済み.blendファイルで使用してください")
             return {'CANCELLED'}
 
+        if resolve_pipeline(context, reexport=True) == 'V020':
+            return _run_legacy(self, context, "re_export")
+        context.scene[PIPELINE_KEY] = 'CURRENT'
         props = context.scene.vrm2gmod
         model_name = sanitize_name(props.model_name) or "my_model"
+
+        # A playermodel needs real limbs. A .blend saved mid-way (kachua:
+        # 7 ValveBiped bones, no arms/legs) compiles but explodes in game.
+        if props.model_type in ('PLAYERMODEL', 'NPC'):
+            limbs = ("L_UpperArm", "R_UpperArm", "L_Forearm", "R_Forearm",
+                     "L_Thigh", "R_Thigh", "L_Calf", "R_Calf")
+            missing = [b for b in limbs
+                       if f"ValveBiped.Bip01_{b}" not in armature.data.bones]
+            if missing:
+                self.report({'ERROR'},
+                            "手足のボーンが足りないため再出力を中止しました"
+                            f"（{', '.join(missing)}）。この.blendは変換途中の"
+                            "保存か、人型でないモデルです（超アバウトなら種別をABAUTOに）")
+                return {'CANCELLED'}
 
         output_base = bpy.path.abspath(props.output_path)
         if not output_base:
@@ -796,6 +1015,14 @@ class VRM2GMOD_OT_ReExport(_ConvertMixin, Operator):
 
         self.report({'INFO'},
                     f"再出力開始 出力先: {output_base}")
+        self._start_time = time.time()
+        self._pre_log = [
+            f"モデル名: {model_name} / 種別: {props.model_type} / "
+            f"Blender {bpy.app.version_string} / アドオン {_addon_version()} / 処理方式: 新方式",
+            f"入力経路: 変換済み.blendの再出力 {bpy.data.filepath or '(未保存)'}",
+            "  (ボーンリマップ・メッシュ準備・A-pose変換はスキップ。腕の開き補正・Flex選択は再計算)",
+            "[入力] " + _scene_stats(context) + " / " + _bone_stats(armature),
+        ]
 
         result = self._run_export_pipeline(
             context, armature, output_base, compile_dir, models_dir, model_name)

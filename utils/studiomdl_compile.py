@@ -29,9 +29,31 @@ _ERROR_PATTERNS: list[tuple[str, str]] = [
      "頂点のボーンインデックスが不正です。ウェイトペイントを確認してください"),
     (r"unknown command",
      "QCファイルに不明なコマンドがあります。QC生成の結果を確認してください"),
+    (r"too many flex controllers",
+     "flexコントローラーが上限(96)を超えています。表情パネルで有効なShape Keyを減らしてください"),
     (r"error compiling",
      "コンパイルエラーが発生しました。上記のログを確認してください"),
 ]
+
+_ERROR_LINE_RE = re.compile(r"^\s*(ERROR|Error)\b")
+
+
+def extract_error_lines(output: str, limit: int = 20) -> list[str]:
+    """Return studiomdl 'ERROR:' lines (deduplicated, in order)."""
+    seen, lines = set(), []
+    for raw in output.splitlines():
+        line = raw.strip()
+        if _ERROR_LINE_RE.match(line) and line not in seen:
+            seen.add(line)
+            lines.append(line)
+            if len(lines) >= limit:
+                break
+    return lines
+
+
+def analyze_errors(output: str) -> list[str]:
+    """Public alias used by the conversion log."""
+    return _analyze_errors(output)
 
 
 def _analyze_errors(output: str) -> list[str]:

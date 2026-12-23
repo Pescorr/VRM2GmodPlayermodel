@@ -25,6 +25,27 @@ from ..utils.vtf_convert import convert_to_vtf
 from ..utils.vtf_writer import png_to_vtf_blender
 
 
+# Largest texture edge Source/GMod accepts. The VTF writer used to clamp to
+# 2048 silently, halving 4096 textures (Thalion's Body.png) without notice.
+SOURCE_MAX_TEXTURE = 4096
+
+
+def _vtf_sizes(materials_dir):
+    """[(name, w, h)] read from the VTF headers in a materials folder."""
+    import struct
+    out = []
+    try:
+        for fn in sorted(os.listdir(materials_dir)):
+            if fn.endswith(".vtf"):
+                with open(os.path.join(materials_dir, fn), "rb") as f:
+                    head = f.read(20)
+                w, h = struct.unpack_from("<HH", head, 16)
+                out.append((fn[:-4], w, h))
+    except OSError:
+        pass
+    return out
+
+
 class VRM2GMOD_OT_MaterialConvert(Operator):
     bl_idname = "vrm2gmod.material_convert"
     bl_label = "マテリアル変換"
@@ -108,12 +129,13 @@ class VRM2GMOD_OT_MaterialConvert(Operator):
             vtfcmd_path = ""
 
         material_statuses = {}
+        self._tex_log = []
         for mat in materials:
             mat_name = mat_name_map[mat.name]
             override = override_map.get(mat.name)
             vmt_props = vmt_props_map.get(mat.name)
-            # P5: テクスチャ最大サイズ（0=無効）
-            max_tex = int(getattr(props, 'texture_max_size', 1024))
+            # P5: テクスチャ最大サイズ（0=縮小しない。失敗したときだけ自動で縮小）
+            max_tex = int(getattr(props, 'texture_max_size', 0))
             result = self._process_material(
                 mat, mat_name, tex_dir, materials_dir, cdmaterials,
                 vtfcmd_path, props.auto_vtf, texture_override=override,
@@ -147,6 +169,16 @@ class VRM2GMOD_OT_MaterialConvert(Operator):
         if solid_count > 0:
             status_msg += f", 単色生成={solid_count}"
         self.report({'INFO'}, f"マテリアル変換完了: {status_msg}")
+
+        # Hand the per-texture result to the conversion log (ConvertFull reads it)
+        import json
+        sizes = _vtf_sizes(materials_dir)
+        lines = [f"  テクスチャ: {status_msg} / 縮小設定 "
+                 f"{'なし（元の解像度）' if not max_tex else f'長辺{max_tex}px'}"]
+        if sizes:
+            lines.append("  VTF解像度: " + ", ".join(f"{n} {w}x{h}" for n, w, h in sizes))
+        lines += self._tex_log
+        context.scene["vrm2gmod_tex_log"] = json.dumps(lines, ensure_ascii=False)
         return {'FINISHED'}
 
     def _process_material(self, mat, mat_name, tex_dir, materials_dir,
@@ -287,6 +319,9 @@ class VRM2GMOD_OT_MaterialConvert(Operator):
                 r, g, b = int(color[0]*255), int(color[1]*255), int(color[2]*255)
                 self.report({'INFO'},
                             f"単色テクスチャ生成: {mat_name} (#{r:02X}{g:02X}{b:02X})")
+                if base_tex and base_tex.image:
+                    self._tex_log.append(
+                        f"  ⚠ {mat_name}（{mat.name}）: 画像が読めないので単色で代用")
                 if auto_vtf:
                     ok = self._convert_vtf(
                         vtfcmd_path, tex_dir, materials_dir, base_name,
@@ -421,9 +456,9 @@ class VRM2GMOD_OT_MaterialConvert(Operator):
         png_path = os.path.join(tex_dir, f"{name}.png")
         vtf_path = os.path.join(materials_dir, f"{name}.vtf")
 
-        # P5: downscale oversized textures before VTF conversion (0 = disabled)
+        # P5: downscale only when the user asked for a limit (0 = keep size)
         if max_texture_size and self._downscale_png(png_path, max_texture_size):
-            pass  # resized in place; proceed to convert the smaller PNG
+            self._tex_log.append(f"  {name}: 設定により長辺{max_texture_size}pxへ縮小")
 
         # Try VTFCmd first (produces DXT5 — smaller files)
         if vtfcmd_path:
@@ -432,9 +467,17 @@ class VRM2GMOD_OT_MaterialConvert(Operator):
             if ok:
                 return True
 
-        # Fallback: pure-Python BGRA8888 VTF writer
-        ok, _ = png_to_vtf_blender(png_path, vtf_path, is_normal_map)
-        return ok
+        # Pure-Python BGRA8888 writer at full size (Source's limit is 4096).
+        # Shrink only if that fails (e.g. out of memory), and say so in the log.
+        size = SOURCE_MAX_TEXTURE
+        while True:
+            ok, msg = png_to_vtf_blender(png_path, vtf_path, is_normal_map, max_size=size)
+            if ok or size <= 512:
+                if not ok:
+                    self._tex_log.append(f"  ⚠ {name}: VTF変換に失敗 ({msg})")
+                return ok
+            self._tex_log.append(f"  ⚠ {name}: {size}pxでVTF変換に失敗 ({msg}) → {size // 2}pxで再試行")
+            size //= 2
 
     def _downscale_png(self, png_path, max_size):
         """Downscale a PNG in place if its longest edge exceeds max_size.
@@ -482,27 +525,30 @@ class VRM2GMOD_OT_MaterialConvert(Operator):
         filepath = os.path.join(output_dir, f"{name}.png")
 
         # --- Ensure image data is loaded in memory ---
+        # Never unpack here: unpacking rewrites the image path to a file next
+        # to the currently open .blend, so the saved output .blend loses the
+        # texture as soon as that folder is moved (nanairo, 2026-12-12).
+        if image.packed_file:
+            # Strategy 1: packed PNG — write the original bytes as they are
+            data = image.packed_file.data
+            if data[:8] == b"\x89PNG\r\n\x1a\n":
+                try:
+                    with open(filepath, "wb") as f:
+                        f.write(data)
+                    return True
+                except OSError as e:
+                    self.report({'WARNING'},
+                                f"テクスチャ書き出し失敗 '{image.name}': {e}")
+
         if not image.has_data:
-            # Strategy 1: image is packed inside the .blend/.glb — unpack it
+            # Strategy 2: load the pixels (packed data or file on disk)
             try:
-                if image.packed_file:
-                    image.unpack(method='USE_LOCAL')
-                    image.reload()
+                image.pixels[0]
             except Exception:
                 pass
 
         if not image.has_data:
-            # Strategy 2: image has a filepath — reload from disk
             try:
-                image.reload()
-            except Exception:
-                pass
-
-        if not image.has_data:
-            # Strategy 3: force pack then unpack (triggers data loading)
-            try:
-                image.pack()
-                image.unpack(method='USE_LOCAL')
                 image.reload()
             except Exception:
                 pass
@@ -546,6 +592,10 @@ class VRM2GMOD_OT_MaterialConvert(Operator):
             self.report(
                 {'WARNING'},
                 f"テクスチャ '{image.name}' にデータがありません（スキップ）")
+            self._tex_log.append(
+                f"  ⚠ 画像 '{image.name}' が見つからない"
+                f"（パス: {bpy.path.abspath(image.filepath) or 'なし'}、"
+                f"パック: {'あり' if image.packed_file else 'なし'}）")
             return False
 
         # --- Save as PNG ---

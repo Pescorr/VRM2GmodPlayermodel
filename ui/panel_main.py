@@ -258,6 +258,20 @@ class VRM2GmodProperties(PropertyGroup):
         update=_on_output_path_changed,
     )
 
+    unitypackage_path: StringProperty(
+        name="unitypackage",
+        description="VRChat向け配布の.unitypackage（VRMが無いモデル用）",
+        subtype='FILE_PATH',
+        default="",
+    )
+
+    unity_fbx_path: StringProperty(
+        name="FBX（任意）",
+        description="空ならunitypackage内のFBXを使用",
+        subtype='FILE_PATH',
+        default="",
+    )
+
     auto_compile: BoolProperty(
         name="自動コンパイル",
         description="studiomdlで自動的にMDLをコンパイルする",
@@ -319,6 +333,43 @@ class VRM2GmodProperties(PropertyGroup):
         default='SIMPLE',
     )
 
+    # Explicit numbers keep old .blend files valid: they stored AUTO as 0,
+    # which now loads as TYPE_A (the same algorithm).
+    arm_spread_mode: bpy.props.EnumProperty(
+        name="腕の開き補正",
+        description="GMod のアニメで腕が体に埋まるのを防ぐため、全アニメの上腕を外側へ開く",
+        items=[
+            ('TYPE_A', "TYPE A（自動・頂点）",
+             "腕の頂点で胴体へのめり込みを測る。2026-12-11 に GMod で確認した方式（固定・推奨）", 0),
+            ('TYPE_B', "TYPE B（自動・表面）",
+             "腕の表面の点で測る。ローポリの腕も正しく測れる新方式（試験中）", 3),
+            ('MANUAL', "手動", "下の角度をそのまま使う", 1),
+            ('OFF', "なし", "補正しない（従来の動作）", 2),
+        ],
+        default='TYPE_A',
+    )
+
+    pipeline_version: bpy.props.EnumProperty(
+        name="処理方式",
+        description="変換に使う処理の版",
+        items=[
+            ('AUTO', "自動",
+             "新規の変換は新方式。変換済み.blendの再出力は、その.blendを作った方式"
+             "（v0.2.0 以前に作ったものは従来方式で、見た目を変えない）", 0),
+            ('V020', "従来 (v0.2.0)",
+             "公開版 v0.2.0 と同じ処理をそのまま使う（腕の開き補正・新しい表情選択なし）", 1),
+            ('CURRENT', "新方式",
+             "腕の開き補正・表情の自動選択（96個まで）・Unity読み込みなどを含む現在の処理", 2),
+        ],
+        default='AUTO',
+    )
+
+    arm_spread_deg: FloatProperty(
+        name="開き角(°)",
+        description="上腕を外側へ開く角度。自動のときは測定結果が入る",
+        default=0.0, min=0.0, max=40.0, step=50, precision=1,
+    )
+
     material_naming: bpy.props.EnumProperty(
         name="マテリアル命名",
         description="VMT/VTFのファイル名方式",
@@ -367,10 +418,11 @@ class VRM2GmodProperties(PropertyGroup):
     texture_max_size: IntProperty(
         name="テクスチャ最大サイズ(px)",
         description=(
-            "長辺がこの値を超えるテクスチャはVTF変換前に自動縮小。"
-            "0 = 無効（元サイズのまま）"
+            "長辺がこの値を超えるテクスチャはVTF変換前に縮小。"
+            "0 = 縮小しない（既定。Source の上限 4096px を超えるとき、"
+            "または変換に失敗したときだけ自動で縮小し、ログに残す）"
         ),
-        default=1024, min=0, max=8192, step=16,
+        default=0, min=0, max=8192, step=16,
     )
 
     save_before_convert: BoolProperty(
@@ -486,6 +538,16 @@ class VRM2GMOD_PT_MainPanel(Panel):
             header_text = "VRM/.blend → GMod Playermodel 変換"
         box.label(text=header_text, icon='ARMATURE_DATA')
 
+        # VRChat package import (no VRM needed)
+        if model_type in ('PLAYERMODEL', 'NPC'):
+            ubox = layout.box()
+            ubox.label(text="VRChat配布 (FBX/unitypackage) から読み込み", icon='IMPORT')
+            ubox.prop(props, "unitypackage_path")
+            ubox.prop(props, "unity_fbx_path")
+            ubox.operator("vrm2gmod.import_unitypackage",
+                          text="Unityパッケージから読み込み", icon='PACKAGE')
+            ubox.operator("vrm2gmod.relink_textures", icon='FILE_FOLDER')
+
         # Model settings
         layout.label(text="モデル設定", icon='MESH_DATA')
         layout.prop(props, "model_name")
@@ -535,6 +597,13 @@ class VRM2GMOD_PT_MainPanel(Panel):
         # finger_mode: PLAYERMODEL, NPC
         if model_type in ('PLAYERMODEL', 'NPC'):
             layout.prop(props, "finger_mode")
+            layout.prop(props, "pipeline_version")
+            row = layout.row(align=True)
+            row.enabled = props.pipeline_version != 'V020'  # v0.2.0 has no arm spread
+            row.prop(props, "arm_spread_mode")
+            sub = row.row(align=True)
+            sub.enabled = props.arm_spread_mode == 'MANUAL'
+            sub.prop(props, "arm_spread_deg")
 
         layout.prop(props, "material_naming")
         layout.prop(props, "auto_vtf")

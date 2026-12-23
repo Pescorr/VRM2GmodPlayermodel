@@ -205,7 +205,15 @@ class VRM2GMOD_OT_MeshPrepare(Operator):
         # Filter 3: Geometry-based — exclude disproportionately small meshes
         # A mesh with <1% of the largest mesh's vertex count is likely
         # an accessory (eye highlight sphere, collider, etc.)
-        if len(candidates) > 1:
+        # Skipped for Unity-package imports: there gimmicks are identified by
+        # animation toggles instead, and small parts are real (ahoge, hairpin).
+        from_unity = bool(bpy.context.scene.get("vrm2gmod_unity"))
+        if from_unity and len(candidates) > 1:
+            self.report({'INFO'},
+                        "小規模メッシュ除外: Unity読み込みのためスキップ "
+                        f"({len(candidates)}個を保持)")
+            valid_meshes = candidates
+        elif len(candidates) > 1:
             max_verts = max(len(obj.data.vertices) for obj in candidates)
             threshold = max(max_verts * 0.01, 8)  # at least 8 verts
 
@@ -238,9 +246,21 @@ class VRM2GMOD_OT_MeshPrepare(Operator):
         """Remove underscores from shape key names (Source Engine limitation)."""
         if not obj.data.shape_keys:
             return
+        # Remember the pre-strip names so flex_select can build readable,
+        # collision-free flex names (eye_close_R vs eyecloseR) later.
+        import json
+        scene = bpy.context.scene
+        try:
+            originals = json.loads(scene.get("vrm2gmod_sk_orig", "{}"))
+        except ValueError:
+            originals = {}
         for key in obj.data.shape_keys.key_blocks:
             if "_" in key.name and key.name != "Basis":
-                key.name = key.name.replace("_", "")
+                original = key.name
+                key.name = original.replace("_", "")
+                # Blender may have appended .001 on collision; record final name.
+                originals.setdefault(key.name, original)
+        scene["vrm2gmod_sk_orig"] = json.dumps(originals, ensure_ascii=False)
 
     def _apply_non_armature_modifiers(self, context, obj):
         """Apply all modifiers except Armature."""

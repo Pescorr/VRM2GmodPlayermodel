@@ -46,3 +46,11 @@ desktop.ini
 
 # Reference materials (not part of the addon)
 reference/
+
+# Experiment runs — third-party avatar assets and multi-GB build artifacts.
+# Never publish: contains other creators' models (.blend/.smd/.vta/.vtf) and
+# single files above GitHub's 100 MB limit.
+experiments/
+
+# Local backups / snapshots — may contain credentials (e.g. API tokens)
+_backups/

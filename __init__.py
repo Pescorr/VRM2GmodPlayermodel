@@ -3,7 +3,7 @@
 bl_info = {
     "name": "VRM to GMod Playermodel",
     "author": "Pescorr",
-    "version": (0, 2, 0),
+    "version": (0, 3, 0),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar > VRM2GMod",
     "description": "Convert VRM/VRC/3D models to Garry's Mod playermodels & NPCs",
@@ -12,7 +12,7 @@ bl_info = {
 
 import bpy
 
-from . import preferences
+from . import preferences, legacy_v020
 from .operators import (
     bone_remap,
     mesh_prepare,
@@ -27,6 +27,7 @@ from .operators import (
     apply_a_pose,
     texture_scan,
     smd_export,
+    import_unity,
 )
 from .ui import (
     panel_main,
@@ -53,6 +54,8 @@ modules = [
     apply_a_pose,
     texture_scan,
     smd_export,
+    import_unity,
+    legacy_v020,   # frozen v0.2.0 pipeline (vrm2gmod_legacy.*), see tools/make_legacy.py
     panel_main,
     panel_paths,
     panel_weight_paint,

@@ -45,15 +45,9 @@ class VRM2GMOD_OT_SMDExport(Operator):
         compile_dir = os.path.join(output_base, "compile")
         os.makedirs(compile_dir, exist_ok=True)
 
-        # Find child mesh
-        mesh_obj = None
-        for obj in context.view_layer.objects:
-            try:
-                if obj.type == 'MESH' and obj.parent == armature:
-                    mesh_obj = obj
-                    break
-            except ReferenceError:
-                continue
+        # Body mesh (never a physics box; may be modifier-deformed, unparented)
+        from ..utils.bone_utils import find_body_mesh
+        mesh_obj = find_body_mesh(context, armature)
 
         if not mesh_obj:
             self.report({'ERROR'}, "メッシュが見つかりません")

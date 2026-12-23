@@ -15,6 +15,69 @@ import bpy
 
 
 # ---------------------------------------------------------------------------
+# Relink missing images by file name
+# ---------------------------------------------------------------------------
+
+_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".tga", ".bmp", ".psd")
+
+
+def index_image_files(roots, max_depth=4, max_files=20000):
+    """{lower-case file name: path} for image files under *roots*.
+
+    Bounded so that pointing at a big folder (Downloads, a whole drive)
+    stays fast; the first root wins on duplicate names.
+    """
+    found = {}
+    seen = 0
+    for root in roots:
+        if not root or not os.path.isdir(root):
+            continue
+        base_depth = root.rstrip("\\/").count(os.sep)
+        for cur, dirs, files in os.walk(root):
+            if cur.count(os.sep) - base_depth >= max_depth:
+                dirs[:] = []
+            for f in files:
+                seen += 1
+                if seen > max_files:
+                    return found
+                if f.lower().endswith(_IMAGE_EXTS):
+                    found.setdefault(f.lower(), os.path.join(cur, f))
+    return found
+
+
+def relink_missing_images(roots, images=None, max_depth=4):
+    """Repoint images whose file is gone (and not packed) to a same-named file.
+
+    VRChat FBX files keep the author's absolute paths
+    (``D:\\C\\Documents\\<author>\\...\\体.png``); the same files usually ship
+    next to the package (``<package folder>\\テクスチャ\\体.png``).
+
+    Returns (relinked ["image ← path"], still_missing ["image (file name)"]).
+    """
+    if images is None:
+        images = bpy.data.images
+    index = None
+    relinked, missing = [], []
+    for img in images:
+        if img.source != 'FILE' or img.packed_file is not None or not img.filepath:
+            continue
+        path = bpy.path.abspath(img.filepath)
+        if os.path.isfile(path):
+            continue
+        if index is None:
+            index = index_image_files(roots, max_depth=max_depth)
+        name = os.path.basename(path.replace("\\", "/"))
+        hit = index.get(name.lower())
+        if hit:
+            img.filepath = hit
+            img.reload()
+            relinked.append(f"{img.name} ← {hit}")
+        else:
+            missing.append(f"{img.name} ({name})")
+    return relinked, missing
+
+
+# ---------------------------------------------------------------------------
 # Nearby directory search
 # ---------------------------------------------------------------------------
 

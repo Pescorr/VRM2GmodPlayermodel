@@ -54,11 +54,8 @@ class VRM2GMOD_OT_PhysicsGenerate(Operator):
             bpy.data.objects.remove(obj, do_unlink=True)
 
         # Calculate global height-based scale factor
-        mesh_obj = None
-        for obj in context.scene.objects:
-            if obj.type == 'MESH' and obj.parent == armature:
-                mesh_obj = obj
-                break
+        from ..utils.bone_utils import find_body_mesh
+        mesh_obj = find_body_mesh(context, armature)
 
         height_scale = 1.0
         if mesh_obj:

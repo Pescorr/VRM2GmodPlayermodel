@@ -94,6 +94,42 @@ class VRM2GMOD_OT_ScanMaterials(Operator):
         return {'FINISHED'}
 
 
+class VRM2GMOD_OT_RelinkTextures(Operator):
+    """見つからない画像を、指定フォルダから同じファイル名で探して付け直す"""
+    bl_idname = "vrm2gmod.relink_textures"
+    bl_label = "テクスチャフォルダから接続"
+    bl_description = (
+        "画像ファイルが見つからないテクスチャ（作者のPCのパスのまま等）を、"
+        "指定したフォルダの中から同じファイル名で探して付け直す（サブフォルダも検索）"
+    )
+    bl_options = {'REGISTER', 'UNDO'}
+
+    directory: bpy.props.StringProperty(subtype='DIR_PATH')
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        from ..utils.texture_utils import relink_missing_images
+        folder = bpy.path.abspath(self.directory)
+        if not os.path.isdir(folder):
+            self.report({'ERROR'}, f"フォルダが見つかりません: {folder}")
+            return {'CANCELLED'}
+        relinked, still = relink_missing_images([folder])
+        for line in relinked:
+            self.report({'INFO'}, f"接続: {line}")
+        if find_armature(context) is not None:
+            bpy.ops.vrm2gmod.scan_materials()
+        msg = f"テクスチャ接続: {len(relinked)}件"
+        if still:
+            msg += f" / 見つからない {len(still)}件: {', '.join(still[:5])}"
+            self.report({'WARNING'}, msg)
+        else:
+            self.report({'INFO'}, msg)
+        return {'FINISHED'}
+
+
 class VRM2GMOD_PT_MaterialOverview(Panel):
     """マテリアル概要サブパネル（テクスチャ状態表示・手動割り当て）"""
     bl_label = "マテリアル概要"
@@ -113,8 +149,10 @@ class VRM2GMOD_PT_MaterialOverview(Panel):
         props = context.scene.vrm2gmod
 
         # Scan button
-        layout.operator("vrm2gmod.scan_materials",
-                         text="テクスチャスキャン", icon='VIEWZOOM')
+        row = layout.row(align=True)
+        row.operator("vrm2gmod.scan_materials",
+                     text="テクスチャスキャン", icon='VIEWZOOM')
+        row.operator("vrm2gmod.relink_textures", icon='FILE_FOLDER')
 
         if len(props.material_items) == 0:
             layout.label(text="スキャンボタンを押してください", icon='INFO')
@@ -183,6 +221,7 @@ class VRM2GMOD_PT_MaterialOverview(Panel):
 
 classes = (
     VRM2GMOD_OT_ScanMaterials,
+    VRM2GMOD_OT_RelinkTextures,
     VRM2GMOD_PT_MaterialOverview,
 )
 

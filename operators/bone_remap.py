@@ -27,6 +27,7 @@ from ..utils.bone_utils import (
     cleanup_vertex_weights,
     insert_bone_between,
     simplify_finger_weights,
+    vg_weight,
 )
 
 
@@ -58,7 +59,11 @@ class VRM2GMOD_OT_BoneRemap(Operator):
 
         # Check if this is a pattern-guessed mapping (no VRM metadata)
         has_vrm_ext = getattr(armature.data, 'vrm_addon_extension', None) is not None
-        if has_vrm_ext:
+        from ..utils.bone_utils import get_unity_humanoid_mapping
+        if get_unity_humanoid_mapping(armature):
+            self.report({'INFO'},
+                        f"Unity humanoidマッピング使用: {len(vrm_mapping)}ボーン")
+        elif has_vrm_ext:
             self.report({'INFO'}, f"VRMボーンマッピング検出: {len(vrm_mapping)}ボーン")
         else:
             self.report({'WARNING'},
@@ -623,22 +628,15 @@ class VRM2GMOD_OT_BoneRemap(Operator):
         if not target_vg:
             target_vg = mesh_obj.vertex_groups.new(name=target_name)
 
+        from ..utils.bone_utils import vg_weight, add_weight
         for vert in mesh_obj.data.vertices:
-            try:
-                source_weight = source_vg.weight(vert.index)
-            except RuntimeError:
-                continue
-
+            source_weight = vg_weight(vert, source_vg)
             if source_weight > 0.001:
                 split_amount = source_weight * ratio
                 # Reduce source weight
                 source_vg.add([vert.index], source_weight - split_amount, 'REPLACE')
                 # Add to target
-                try:
-                    existing = target_vg.weight(vert.index)
-                    target_vg.add([vert.index], existing + split_amount, 'REPLACE')
-                except RuntimeError:
-                    target_vg.add([vert.index], split_amount, 'REPLACE')
+                add_weight(vert, target_vg, split_amount)
 
     def _cleanup_orphaned_vertex_groups(self, armature, mesh_objects):
         """Merge orphaned vertex groups into the nearest ValveBiped bone.
@@ -737,20 +735,9 @@ class VRM2GMOD_OT_BoneRemap(Operator):
                 if vert_z < spine1_z or vert_z > neck1_z:
                     continue
 
-                # Get current Spine1 weight
-                spine1_w = 0.0
-                try:
-                    spine1_w = spine1_vg.weight(vert.index)
-                except RuntimeError:
-                    pass
-
-                # Get current Neck1 weight (if any)
-                neck1_w = 0.0
-                if neck1_vg:
-                    try:
-                        neck1_w = neck1_vg.weight(vert.index)
-                    except RuntimeError:
-                        pass
+                # Current Spine1 / Neck1 weights (silent lookups, see vg_weight)
+                spine1_w = vg_weight(vert, spine1_vg)
+                neck1_w = vg_weight(vert, neck1_vg) if neck1_vg else 0.0
 
                 # Only redistribute if this vertex has torso weight
                 torso_weight = spine1_w + neck1_w
